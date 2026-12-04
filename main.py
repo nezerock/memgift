@@ -1,4 +1,6 @@
 import asyncio
+import copy
+import html
 import json
 import logging
 import os
@@ -18,6 +20,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
 )
 from dotenv import load_dotenv
@@ -26,10 +29,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-OWNER_ID = 5976282183
+ADMIN_IDS = {5976282183, 750545571}
 
 MAX_PHOTOS = 2
-MAX_DESCRIPTION_LENGTH = 1020
+MAX_DESCRIPTION_LENGTH = 1000
 MAX_COMMENT_LENGTH = 1000
 MAX_HISTORY_RECORDS = 3
 PHOTO_COLLECTION_DELAY = 1.2
@@ -81,10 +84,11 @@ class AdminComment:
     prompt_message_id: int
 
 
-# Заполняемые формы хранятся в памяти, пока бот работает.
+# Черновики хранятся в памяти, пока работает процесс бота.
 reports: dict[int, Report] = {}
 photo_tasks: dict[int, asyncio.Task] = {}
 admin_comments: dict[int, AdminComment] = {}
+pending_bug_reset: set[int] = set()
 bot_username: Optional[str] = None
 
 
@@ -121,34 +125,13 @@ def init_database() -> None:
         )
         connection.execute(
             """
-            CREATE TABLE IF NOT EXISTS user_menus (
-                user_id INTEGER PRIMARY KEY,
-                message_id INTEGER NOT NULL
+            CREATE TABLE IF NOT EXISTS menu_messages (
+                user_id INTEGER NOT NULL,
+                menu_kind TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                PRIMARY KEY(user_id, menu_kind, message_id)
             )
             """
-        )
-
-
-def get_menu_message_id(user_id: int) -> Optional[int]:
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        row = connection.execute(
-            "SELECT message_id FROM user_menus WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-
-    return int(row[0]) if row else None
-
-
-def save_menu_message_id(user_id: int, message_id: int) -> None:
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.execute(
-            """
-            INSERT INTO user_menus(user_id, message_id)
-            VALUES(?, ?)
-            ON CONFLICT(user_id)
-            DO UPDATE SET message_id = excluded.message_id
-            """,
-            (user_id, message_id),
         )
 
 
@@ -186,7 +169,7 @@ def add_report(
         )
         report_id = int(cursor.lastrowid)
 
-        # В базе остаются только три самые новые заявки пользователя.
+        # Храним только три последние заявки этого пользователя.
         connection.execute(
             """
             DELETE FROM reports
@@ -264,8 +247,90 @@ def set_decision(
         )
 
 
+def menu_ids(user_id: int, menu_kind: str) -> list[int]:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        rows = connection.execute(
+            """
+            SELECT message_id
+            FROM menu_messages
+            WHERE user_id = ? AND menu_kind = ?
+            """,
+            (user_id, menu_kind),
+        ).fetchall()
+
+    return [int(row[0]) for row in rows]
+
+
+def track_menu(user_id: int, menu_kind: str, message_id: int) -> None:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO menu_messages(user_id, menu_kind, message_id)
+            VALUES(?, ?, ?)
+            """,
+            (user_id, menu_kind, message_id),
+        )
+
+
+def untrack_menu(user_id: int, menu_kind: str, message_id: int) -> None:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute(
+            """
+            DELETE FROM menu_messages
+            WHERE user_id = ? AND menu_kind = ? AND message_id = ?
+            """,
+            (user_id, menu_kind, message_id),
+        )
+
+
+async def delete_menus(
+    bot: Bot,
+    user_id: int,
+    menu_kind: str,
+    keep_message_id: Optional[int] = None,
+) -> None:
+    for message_id in menu_ids(user_id, menu_kind):
+        if message_id == keep_message_id:
+            continue
+
+        try:
+            await bot.delete_message(user_id, message_id)
+        except TelegramBadRequest:
+            # Сообщение могло быть уже удалено пользователем или Telegram.
+            pass
+        except TelegramForbiddenError:
+            pass
+
+        untrack_menu(user_id, menu_kind, message_id)
+
+
+async def send_menu(
+    bot: Bot,
+    user_id: int,
+    menu_kind: str,
+    text: str,
+    keyboard: InlineKeyboardMarkup,
+    parse_mode: Optional[str] = None,
+) -> Message:
+    # Сначала отправляем новое меню, потом удаляем старые меню этого типа.
+    message = await bot.send_message(
+        user_id,
+        text,
+        reply_markup=keyboard,
+        parse_mode=parse_mode,
+    )
+    track_menu(user_id, menu_kind, message.message_id)
+    await delete_menus(
+        bot,
+        user_id,
+        menu_kind,
+        keep_message_id=message.message_id,
+    )
+    return message
+
+
 # ---------------------------------------------------------------------------
-# Клавиатуры и тексты
+# Тексты и клавиатуры
 # ---------------------------------------------------------------------------
 
 def form_text(report: Report, notice: Optional[str] = None) -> str:
@@ -385,6 +450,25 @@ def back_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def bug_reset_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Ок, начать заново",
+                    callback_data="bugreset:new",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Удалить старое и перенести заполненное",
+                    callback_data="bugreset:transfer",
+                )
+            ],
+        ]
+    )
+
+
 def admin_review_keyboard(report_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -438,45 +522,22 @@ def admin_cancel_keyboard(report_id: int) -> InlineKeyboardMarkup:
 
 
 # ---------------------------------------------------------------------------
-# Одно меню пользователя: редактируем сообщение вместо создания копий
+# Меню отправки бага и фотографии
 # ---------------------------------------------------------------------------
 
-async def show_user_screen(
+async def show_report_screen(
     bot: Bot,
     user_id: int,
     text: str,
     keyboard: InlineKeyboardMarkup,
-    parse_mode: Optional[str] = None,
-) -> int:
-    old_message_id = get_menu_message_id(user_id)
-
-    if old_message_id:
-        try:
-            await bot.edit_message_text(
-                text,
-                chat_id=user_id,
-                message_id=old_message_id,
-                reply_markup=keyboard,
-                parse_mode=parse_mode,
-            )
-            return old_message_id
-        except TelegramBadRequest as error:
-            if "message is not modified" in str(error).lower():
-                return old_message_id
-
-            try:
-                await bot.delete_message(user_id, old_message_id)
-            except Exception:
-                pass
-
-    message = await bot.send_message(
+) -> None:
+    await send_menu(
+        bot,
         user_id,
+        "report",
         text,
-        reply_markup=keyboard,
-        parse_mode=parse_mode,
+        keyboard,
     )
-    save_menu_message_id(user_id, message.message_id)
-    return message.message_id
 
 
 async def show_form(
@@ -485,7 +546,7 @@ async def show_form(
     report: Report,
     notice: Optional[str] = None,
 ) -> None:
-    await show_user_screen(
+    await show_report_screen(
         bot,
         user_id,
         form_text(report, notice),
@@ -499,10 +560,6 @@ async def cancel_photo_task(user_id: int) -> None:
     if task and not task.done():
         task.cancel()
 
-
-# ---------------------------------------------------------------------------
-# Фотографии
-# ---------------------------------------------------------------------------
 
 async def collect_photos_later(
     bot: Bot,
@@ -523,11 +580,11 @@ async def collect_photos_later(
         report.ignored_photo_count = 0
         report.mode = None
 
-        if report.photos:
-            notice = "Изображения прикреплены."
-        else:
-            notice = "Изображение не получено."
-
+        notice = (
+            "Изображения прикреплены."
+            if report.photos
+            else "Изображение не получено."
+        )
         if had_overflow:
             notice += f" Можно прикрепить не больше {MAX_PHOTOS}."
 
@@ -541,12 +598,15 @@ async def collect_photos_later(
 
 
 # ---------------------------------------------------------------------------
-# Сообщение администратору: заявка целиком в одном сообщении
+# Отправка заявки администратору
 # ---------------------------------------------------------------------------
 
 def build_admin_caption(report_id: int, data: dict) -> str:
-    username = f"@{data['username']}" if data.get("username") else "не указан"
-
+    username = (
+        f"@{data['username']}"
+        if data.get("username")
+        else "не указан"
+    )
     return (
         f"Новый баг-репорт #{report_id}\n"
         f"От: {data['user_name']} ({username})\n"
@@ -556,18 +616,17 @@ def build_admin_caption(report_id: int, data: dict) -> str:
     )
 
 
-def max_description_for_photo(
-    report_id: int,
-    data: dict,
-) -> int:
+def max_description_for_photo(data: dict) -> int:
+    # Оставляем запас под ID заявки, чтобы caption гарантированно
+    # не превысил лимит Telegram в 1024 символа.
     caption_without_description = build_admin_caption(
-        report_id,
+        999999999999,
         {**data, "description": ""},
     )
     return max(0, 1024 - len(caption_without_description))
 
 
-async def send_report_to_admin(
+async def send_report_to_admins(
     bot: Bot,
     report_id: int,
     data: dict,
@@ -575,21 +634,50 @@ async def send_report_to_admin(
     caption = build_admin_caption(report_id, data)
     photos = data.get("photos") or []
 
-    if photos:
-        # Фото, тема, описание, автор и кнопки — одно сообщение.
-        # Дополнительное фото отправить в это же сообщение Telegram не позволяет.
-        await bot.send_photo(
-            OWNER_ID,
-            photos[0],
-            caption=caption,
-            reply_markup=admin_review_keyboard(report_id),
-        )
-    else:
-        await bot.send_message(
-            OWNER_ID,
-            caption,
-            reply_markup=admin_review_keyboard(report_id),
-        )
+    for admin_id in ADMIN_IDS:
+        try:
+            if len(photos) >= 2:
+                media = [
+                    InputMediaPhoto(
+                        media=photos[0],
+                        caption=caption,
+                    ),
+                    InputMediaPhoto(media=photos[1]),
+                ]
+                messages = await bot.send_media_group(admin_id, media)
+                first_message = messages[0]
+                await bot.edit_message_reply_markup(
+                    chat_id=admin_id,
+                    message_id=first_message.message_id,
+                    reply_markup=admin_review_keyboard(report_id),
+                )
+
+            elif len(photos) == 1:
+                await bot.send_photo(
+                    admin_id,
+                    photos[0],
+                    caption=caption,
+                    reply_markup=admin_review_keyboard(report_id),
+                )
+
+            else:
+                await bot.send_message(
+                    admin_id,
+                    caption,
+                    reply_markup=admin_review_keyboard(report_id),
+                )
+
+        except TelegramForbiddenError:
+            logger.warning(
+                "Администратор %s не открыл личный чат с ботом",
+                admin_id,
+            )
+        except TelegramBadRequest:
+            logger.exception(
+                "Не удалось отправить заявку #%s администратору %s",
+                report_id,
+                admin_id,
+            )
 
 
 async def edit_admin_message(
@@ -600,7 +688,6 @@ async def edit_admin_message(
     keyboard: Optional[InlineKeyboardMarkup],
 ) -> None:
     try:
-        # Для сообщения с фотографией меняем подпись.
         await bot.edit_message_caption(
             chat_id=chat_id,
             message_id=message_id,
@@ -610,10 +697,7 @@ async def edit_admin_message(
     except TelegramBadRequest as error:
         error_text = str(error).lower()
 
-        if (
-            "there is no caption" in error_text
-            or "message can't be edited" in error_text
-        ):
+        if "there is no caption" in error_text:
             await bot.edit_message_text(
                 text,
                 chat_id=chat_id,
@@ -633,15 +717,13 @@ def decision_text(
         f"Репорт #{report_id} — "
         f"{STATUS_LABELS[decision].lower()}."
     )
-
     if comment:
         text += f"\nКомментарий: {comment}"
-
     return text
 
 
 # ---------------------------------------------------------------------------
-# Команды
+# Команды бота
 # ---------------------------------------------------------------------------
 
 @router.message(CommandStart())
@@ -655,20 +737,43 @@ async def start_command(
 
     user_id = message.from_user.id
     await cancel_photo_task(user_id)
-    reports.pop(user_id, None)
 
+    # Ссылка из группы с параметром /start report открывает форму.
     if command.args and command.args.strip().lower() in {"report", "bug"}:
-        report = Report()
-        reports[user_id] = report
-        await show_form(bot, user_id, report)
+        await start_new_bug_form(bot, user_id, preserve_existing=False)
         return
 
-    await show_user_screen(
+    reports.pop(user_id, None)
+    pending_bug_reset.discard(user_id)
+
+    await send_menu(
         bot,
         user_id,
+        "home",
         "Главное меню. Выберите действие:",
         home_keyboard(),
     )
+
+
+async def start_new_bug_form(
+    bot: Bot,
+    user_id: int,
+    preserve_existing: bool,
+) -> None:
+    old_report = reports.get(user_id)
+
+    if preserve_existing and old_report:
+        new_report = copy.deepcopy(old_report)
+        new_report.mode = None
+        new_report.pending_photo_ids.clear()
+        new_report.ignored_photo_count = 0
+    else:
+        new_report = Report()
+
+    reports[user_id] = new_report
+    pending_bug_reset.discard(user_id)
+
+    await show_form(bot, user_id, new_report)
 
 
 @router.message(Command("bug"))
@@ -677,15 +782,6 @@ async def bug_command(
     bot: Bot,
 ) -> None:
     if not message.from_user:
-        return
-
-    if message.chat.type == "private":
-        user_id = message.from_user.id
-        await cancel_photo_task(user_id)
-
-        report = Report()
-        reports[user_id] = report
-        await show_form(bot, user_id, report)
         return
 
     if message.chat.type in {"group", "supergroup"}:
@@ -707,45 +803,40 @@ async def bug_command(
             "Если вы хотите зарепортить баг, нажмите сюда.",
             reply_markup=keyboard,
         )
+        return
 
-
-@router.message(Command("cancel"))
-async def cancel_command(
-    message: Message,
-    bot: Bot,
-) -> None:
-    if message.chat.type != "private" or not message.from_user:
+    if message.chat.type != "private":
         return
 
     user_id = message.from_user.id
+    await cancel_photo_task(user_id)
 
-    if user_id == OWNER_ID and user_id in admin_comments:
-        pending = admin_comments.pop(user_id)
-
-        try:
-            await bot.edit_message_text(
-                "Добавление комментария отменено.",
-                chat_id=OWNER_ID,
-                message_id=pending.prompt_message_id,
-            )
-        except TelegramBadRequest:
-            pass
-
+    # Если старое меню формы существует, сначала спрашиваем,
+    # удалить его с заполненными данными или начать с нуля.
+    if menu_ids(user_id, "report"):
+        pending_bug_reset.add(user_id)
+        await send_menu(
+            bot,
+            user_id,
+            "bug_prompt",
+            (
+                "Внимание, вы создали новое меню отправки багов. "
+                "Старое меню будет удалено.\n"
+                "Выберите, что сделать с уже заполненными полями."
+            ),
+            bug_reset_keyboard(),
+        )
         return
 
-    await cancel_photo_task(user_id)
-    reports.pop(user_id, None)
-
-    await show_user_screen(
+    await start_new_bug_form(
         bot,
         user_id,
-        "Главное меню. Выберите действие:",
-        home_keyboard(),
+        preserve_existing=False,
     )
 
 
 # ---------------------------------------------------------------------------
-# Кнопки пользовательского меню
+# Главное меню и история
 # ---------------------------------------------------------------------------
 
 @router.callback_query(F.data.startswith("home:"))
@@ -759,23 +850,40 @@ async def home_callback(
 
     user_id = callback.from_user.id
     action = callback.data.split(":", 1)[1]
-    await cancel_photo_task(user_id)
 
     if action == "menu":
         reports.pop(user_id, None)
-        await show_user_screen(
+        await send_menu(
             bot,
             user_id,
+            "home",
             "Главное меню. Выберите действие:",
             home_keyboard(),
         )
 
     elif action == "report":
-        report = Report()
-        reports[user_id] = report
-        await show_form(bot, user_id, report)
+        if menu_ids(user_id, "report"):
+            pending_bug_reset.add(user_id)
+            await send_menu(
+                bot,
+                user_id,
+                "bug_prompt",
+                (
+                    "Внимание, вы создали новое меню отправки багов. "
+                    "Старое меню будет удалено.\n"
+                    "Выберите, что сделать с уже заполненными полями."
+                ),
+                bug_reset_keyboard(),
+            )
+        else:
+            await start_new_bug_form(
+                bot,
+                user_id,
+                preserve_existing=False,
+            )
 
     elif action == "history":
+        await cancel_photo_task(user_id)
         items = get_user_reports(user_id)
 
         if not items:
@@ -789,60 +897,86 @@ async def home_callback(
                     item["status"],
                 )
                 chunk = (
-                    f"\n\n<b>#{item['id']} · {item['created_at']}</b>\n"
-                    f"Тема: {item['topic']}\n"
-                    f"Статус: {status}\n"
-                    f"Описание: {item['description'][:500]}"
+                    f"\n\n<b>#{item['id']} · "
+                    f"{html.escape(item['created_at'])}</b>\n"
+                    f"Тема: {html.escape(item['topic'])}\n"
+                    f"Статус: {html.escape(status)}\n"
+                    f"Описание: "
+                    f"{html.escape(item['description'][:500])}"
                 )
 
                 if item.get("admin_comment"):
                     chunk += (
                         "\nКомментарий администратора: "
-                        f"{item['admin_comment']}"
+                        f"{html.escape(item['admin_comment'])}"
                     )
 
                 chunks.append(chunk)
 
             text = "".join(chunks)
 
-        # Пользовательский текст экранируется перед HTML-разметкой.
-        safe_text = text
-        if items:
-            safe_chunks = ["<b>Последние заявки</b>"]
-            for item in items:
-                status = STATUS_LABELS.get(
-                    item["status"],
-                    item["status"],
-                )
-                chunk = (
-                    f"\n\n<b>#{item['id']} · "
-                    f"{html_escape(item['created_at'])}</b>\n"
-                    f"Тема: {html_escape(item['topic'])}\n"
-                    f"Статус: {html_escape(status)}\n"
-                    f"Описание: "
-                    f"{html_escape(item['description'][:500])}"
-                )
-
-                if item.get("admin_comment"):
-                    chunk += (
-                        "\nКомментарий администратора: "
-                        f"{html_escape(item['admin_comment'])}"
-                    )
-
-                safe_chunks.append(chunk)
-
-            safe_text = "".join(safe_chunks)
-
-        await show_user_screen(
+        await send_menu(
             bot,
             user_id,
-            safe_text,
+            "history",
+            text,
             home_back_keyboard(),
             parse_mode="HTML" if items else None,
         )
 
     await callback.answer()
 
+
+@router.callback_query(F.data.startswith("bugreset:"))
+async def bug_reset_callback(
+    callback: CallbackQuery,
+    bot: Bot,
+) -> None:
+    if callback.message is None or callback.message.chat.type != "private":
+        await callback.answer()
+        return
+
+    user_id = callback.from_user.id
+
+    if user_id not in pending_bug_reset:
+        await callback.answer("Это меню уже устарело", show_alert=True)
+        return
+
+    action = callback.data.split(":", 1)[1]
+
+    if action == "new":
+        await start_new_bug_form(
+            bot,
+            user_id,
+            preserve_existing=False,
+        )
+    elif action == "transfer":
+        await start_new_bug_form(
+            bot,
+            user_id,
+            preserve_existing=True,
+        )
+
+    # Убираем предупреждение после создания новой формы.
+    try:
+        await bot.delete_message(
+            user_id,
+            callback.message.message_id,
+        )
+    except TelegramBadRequest:
+        pass
+
+    untrack_menu(
+        user_id,
+        "bug_prompt",
+        callback.message.message_id,
+    )
+    await callback.answer()
+
+
+# ---------------------------------------------------------------------------
+# Заполнение формы
+# ---------------------------------------------------------------------------
 
 @router.callback_query(F.data == "topic_menu")
 async def topic_menu_callback(
@@ -853,7 +987,7 @@ async def topic_menu_callback(
 
     if report:
         report.mode = None
-        await show_user_screen(
+        await show_report_screen(
             bot,
             callback.from_user.id,
             "Выберите тему репорта:",
@@ -907,13 +1041,13 @@ async def description_callback(
 
     if report:
         report.mode = "description"
-        await show_user_screen(
+        await show_report_screen(
             bot,
             callback.from_user.id,
-            f"Опишите баг одним сообщением. Максимум — "
-            f"{MAX_DESCRIPTION_LENGTH} символов.\n"
-            "Если к заявке добавлено фото, допустимый лимит будет ниже, "
-            "чтобы всё поместилось в одно сообщение администратору.",
+            (
+                f"Опишите баг одним сообщением. "
+                f"Максимальная длина — {MAX_DESCRIPTION_LENGTH} символов."
+            ),
             back_keyboard(),
         )
 
@@ -932,114 +1066,19 @@ async def photos_callback(
         report.pending_photo_ids.clear()
         report.ignored_photo_count = 0
 
-        await show_user_screen(
+        await show_report_screen(
             bot,
             callback.from_user.id,
-            f"Отправьте до {MAX_PHOTOS} изображений. "
-            "Можно отправить их альбомом или отдельными сообщениями.\n"
-            "После отправки бот вернёт вас к форме.",
+            (
+                f"Отправьте до {MAX_PHOTOS} изображений одним альбомом "
+                "или отдельными сообщениями. "
+                "После отправки бот вернёт вас к форме."
+            ),
             back_keyboard(),
         )
 
     await callback.answer()
 
-
-@router.callback_query(F.data == "submit")
-async def submit_callback(
-    callback: CallbackQuery,
-    bot: Bot,
-) -> None:
-    user_id = callback.from_user.id
-    report = reports.get(user_id)
-
-    if not report or not report.topic or not report.description:
-        await callback.answer(
-            "Сначала заполните тему и описание",
-            show_alert=True,
-        )
-        return
-
-    # Дожидаемся уже полученных фото и включаем их в заявку.
-    await cancel_photo_task(user_id)
-    available_slots = MAX_PHOTOS - len(report.photos)
-    report.photos.extend(report.pending_photo_ids[:available_slots])
-
-    user_data = {
-        "user_id": user_id,
-        "user_name": callback.from_user.full_name,
-        "username": callback.from_user.username,
-        "topic": report.topic,
-        "description": "",
-    }
-
-    if report.photos:
-        # Берём ID с большим числом цифр, чтобы запас длины был безопасным.
-        allowed_description_length = max_description_for_photo(
-            999999999999,
-            user_data,
-        )
-    else:
-        allowed_description_length = MAX_DESCRIPTION_LENGTH
-
-    description_length = len(report.description)
-
-    if description_length > allowed_description_length:
-        excess = description_length - allowed_description_length
-        await show_form(
-            bot,
-            user_id,
-            report,
-            (
-                f"Описание превышает лимит на {excess} символов. "
-                f"Максимум для этой заявки: "
-                f"{allowed_description_length} символов. "
-                "Сократите описание и отправьте его заново."
-            ),
-        )
-        await callback.answer(
-            f"Превышение лимита: {excess} символов",
-            show_alert=True,
-        )
-        return
-
-    report_id = add_report(
-        user_id,
-        callback.from_user.full_name,
-        callback.from_user.username,
-        report,
-    )
-    data = get_report(report_id)
-
-    try:
-        await send_report_to_admin(bot, report_id, data)
-    except (TelegramForbiddenError, TelegramBadRequest):
-        logger.exception(
-            "Не удалось отправить заявку #%s администратору",
-            report_id,
-        )
-        await show_form(
-            bot,
-            user_id,
-            report,
-            "Не удалось доставить заявку администратору. "
-            "Попробуйте отправить её позже.",
-        )
-        await callback.answer("Не удалось отправить заявку", show_alert=True)
-        return
-
-    await show_user_screen(
-        bot,
-        user_id,
-        f"Баг-репорт отправлен администратору. Номер заявки: #{report_id}.",
-        home_back_keyboard(),
-    )
-    reports.pop(user_id, None)
-    await callback.answer("Заявка отправлена")
-
-
-# ---------------------------------------------------------------------------
-# Сообщения пользователя: описание и фотографии
-# ---------------------------------------------------------------------------
 
 @router.message(F.photo)
 async def photo_message(
@@ -1082,9 +1121,9 @@ async def private_text_message(
 
     user_id = message.from_user.id
 
-    # Текст администратора — комментарий к заявке.
-    pending_comment = admin_comments.get(user_id)
-    if user_id == OWNER_ID and pending_comment:
+    # Текст администратора, если он ожидается, считается комментарием.
+    pending = admin_comments.get(user_id)
+    if user_id in ADMIN_IDS and pending:
         comment = message.text.strip()
 
         if not comment:
@@ -1093,20 +1132,20 @@ async def private_text_message(
 
         comment = comment[:MAX_COMMENT_LENGTH]
         set_decision(
-            pending_comment.report_id,
-            pending_comment.decision,
+            pending.report_id,
+            pending.decision,
             comment,
         )
 
-        data = get_report(pending_comment.report_id)
+        data = get_report(pending.report_id)
         if data:
             await edit_admin_message(
                 bot,
-                OWNER_ID,
-                pending_comment.report_message_id,
+                user_id,
+                pending.report_message_id,
                 decision_text(
-                    pending_comment.report_id,
-                    pending_comment.decision,
+                    pending.report_id,
+                    pending.decision,
                     comment,
                 ),
                 None,
@@ -1116,8 +1155,8 @@ async def private_text_message(
                 await bot.send_message(
                     data["user_id"],
                     (
-                        f"Ваша заявка #{pending_comment.report_id}: "
-                        f"{STATUS_LABELS[pending_comment.decision].lower()}.\n"
+                        f"Ваша заявка #{pending.report_id}: "
+                        f"{STATUS_LABELS[pending.decision].lower()}.\n"
                         f"Комментарий администратора: {comment}"
                     ),
                 )
@@ -1127,8 +1166,8 @@ async def private_text_message(
         try:
             await bot.edit_message_text(
                 "Комментарий сохранён.",
-                chat_id=OWNER_ID,
-                message_id=pending_comment.prompt_message_id,
+                chat_id=user_id,
+                message_id=pending.prompt_message_id,
             )
         except TelegramBadRequest:
             pass
@@ -1147,14 +1186,13 @@ async def private_text_message(
             await message.reply("Описание не может быть пустым.")
             return
 
-        description_length = len(description)
-
-        if description_length > MAX_DESCRIPTION_LENGTH:
-            excess = description_length - MAX_DESCRIPTION_LENGTH
+        length = len(description)
+        if length > MAX_DESCRIPTION_LENGTH:
+            excess = length - MAX_DESCRIPTION_LENGTH
             await message.reply(
                 f"Описание превышает лимит на {excess} символов. "
                 f"Максимум — {MAX_DESCRIPTION_LENGTH}. "
-                "Сократите текст и отправьте его ещё раз."
+                "Сократите описание и отправьте его ещё раз."
             )
             return
 
@@ -1168,21 +1206,8 @@ async def private_text_message(
         )
 
 
-@router.message(F.chat.type == "private")
-async def private_other_message(message: Message) -> None:
-    if (
-        message.from_user
-        and message.from_user.id == OWNER_ID
-        and message.from_user.id in admin_comments
-    ):
-        await message.reply(
-            "Отправьте комментарий текстовым сообщением "
-            "или нажмите «Отменить»."
-        )
-
-
 # ---------------------------------------------------------------------------
-# Кнопки администратора
+# Решение администратора
 # ---------------------------------------------------------------------------
 
 @router.callback_query(F.data.startswith("admin:"))
@@ -1190,8 +1215,10 @@ async def admin_callback(
     callback: CallbackQuery,
     bot: Bot,
 ) -> None:
+    admin_id = callback.from_user.id
+
     if (
-        callback.from_user.id != OWNER_ID
+        admin_id not in ADMIN_IDS
         or callback.message is None
         or callback.message.chat.type != "private"
     ):
@@ -1235,7 +1262,7 @@ async def admin_callback(
             return
 
         if action == "comment":
-            if OWNER_ID in admin_comments:
+            if admin_id in admin_comments:
                 await callback.answer(
                     "Сначала завершите или отмените текущий комментарий",
                     show_alert=True,
@@ -1243,11 +1270,11 @@ async def admin_callback(
                 return
 
             prompt = await bot.send_message(
-                OWNER_ID,
+                admin_id,
                 f"Напишите комментарий к заявке #{report_id}:",
                 reply_markup=admin_cancel_keyboard(report_id),
             )
-            admin_comments[OWNER_ID] = AdminComment(
+            admin_comments[admin_id] = AdminComment(
                 report_id=report_id,
                 decision=decision,
                 report_message_id=callback.message.message_id,
@@ -1281,15 +1308,15 @@ async def admin_callback(
 
     elif action == "cancel_comment" and len(parts) == 3:
         report_id = int(parts[2])
-        pending = admin_comments.get(OWNER_ID)
+        pending = admin_comments.get(admin_id)
 
         if pending and pending.report_id == report_id:
-            admin_comments.pop(OWNER_ID, None)
+            admin_comments.pop(admin_id, None)
 
             try:
                 await bot.edit_message_text(
                     "Добавление комментария отменено.",
-                    chat_id=OWNER_ID,
+                    chat_id=admin_id,
                     message_id=pending.prompt_message_id,
                 )
             except TelegramBadRequest:
@@ -1303,10 +1330,28 @@ async def admin_callback(
         await callback.answer()
 
 
-def html_escape(value: str) -> str:
-    import html
+# Неизвестные slash-команды больше не остаются без ответа.
+@router.message(
+    F.chat.type == "private",
+    F.text.startswith("/"),
+)
+async def unknown_private_command(message: Message) -> None:
+    if message.from_user and message.from_user.id in ADMIN_IDS:
+        await message.reply(
+            "Команда не распознана. Используйте /start, /bug или /cancel."
+        )
 
-    return html.escape(value)
+
+@router.message(F.chat.type == "private")
+async def private_other_message(message: Message) -> None:
+    if (
+        message.from_user
+        and message.from_user.id in ADMIN_IDS
+        and message.from_user.id in admin_comments
+    ):
+        await message.reply(
+            "Отправьте комментарий текстом или нажмите «Отменить»."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1328,24 +1373,28 @@ async def main() -> None:
     identity = await bot.get_me()
     bot_username = identity.username
 
+    private_commands = [
+        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="bug", description="Отправить баг-репорт"),
+        BotCommand(command="cancel", description="Отменить действие"),
+    ]
     await bot.set_my_commands(
-        [
-            BotCommand(command="start", description="Главное меню"),
-            BotCommand(command="bug", description="Отправить баг-репорт"),
-        ],
+        private_commands,
         scope=BotCommandScopeAllPrivateChats(),
     )
     await bot.set_my_commands(
-        [
-            BotCommand(command="bug", description="Сообщить о баге"),
-        ],
+        [BotCommand(command="bug", description="Сообщить о баге")],
         scope=BotCommandScopeAllGroupChats(),
     )
 
     dispatcher = Dispatcher()
     dispatcher.include_router(router)
 
-    logger.info("Бот запущен: @%s", bot_username)
+    logger.info(
+        "Бот запущен: @%s; администраторы: %s",
+        bot_username,
+        sorted(ADMIN_IDS),
+    )
 
     try:
         await dispatcher.start_polling(
