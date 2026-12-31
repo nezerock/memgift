@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Optional
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
@@ -88,7 +88,7 @@ router = Router()
 
 async def ban_guard(handler, event, data):
     user = getattr(event, "from_user", None)
-    if user is None or user.id in ADMIN_IDS:
+    if user is None or is_admin(user.id):
         return await handler(event, data)
     ban = active_ban(user.id)
     if not ban:
@@ -142,6 +142,7 @@ quest_admin_states: dict[int, str] = {}
 quest_drafts: dict[int, dict] = {}
 ban_admin_states: dict[int, str] = {}
 ban_targets: dict[int, int] = {}
+broadcast_drafts: dict[int, str] = {}
 bot_username: Optional[str] = None
 
 
@@ -241,6 +242,7 @@ def init_database() -> None:
         if "quest_key" not in claim_columns:
             connection.execute("ALTER TABLE quest_claims ADD COLUMN quest_key TEXT NOT NULL DEFAULT ''")
         connection.execute("CREATE TABLE IF NOT EXISTS known_users (user_id INTEGER PRIMARY KEY, first_seen_at TEXT NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY, added_at TEXT NOT NULL, added_by INTEGER NOT NULL)")
         connection.execute("INSERT OR IGNORE INTO known_users(user_id, first_seen_at) SELECT user_id, created_at FROM reports")
         connection.execute("INSERT OR IGNORE INTO known_users(user_id, first_seen_at) SELECT user_id, '' FROM drafts")
         connection.execute("INSERT OR IGNORE INTO known_users(user_id, first_seen_at) SELECT user_id, '' FROM menu_messages")
@@ -331,6 +333,7 @@ def delete_draft(user_id: int, report_type: Optional[str] = None) -> None:
         reports.pop(user_id, None)
         reports.pop((user_id, "bug"), None)
         reports.pop((user_id, "scam"), None)
+        reports.pop((user_id, "idea"), None)
 
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.execute(
@@ -386,6 +389,7 @@ def clear_all_data() -> None:
         connection.execute("DELETE FROM quests")
         connection.execute("DELETE FROM quest_claims")
         connection.execute("DELETE FROM known_users")
+        connection.execute("DELETE FROM admins")
         connection.execute("DELETE FROM bans")
         connection.execute("DELETE FROM sqlite_sequence WHERE name = 'reports'")
 
@@ -444,6 +448,29 @@ def known_user_ids() -> list[int]:
         return [int(row[0]) for row in connection.execute("SELECT user_id FROM known_users").fetchall()]
 
 
+def is_admin(user_id: int) -> bool:
+    if user_id in ADMIN_IDS:
+        return True
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        return connection.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,)).fetchone() is not None
+
+
+def all_admin_ids() -> set[int]:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        rows = connection.execute("SELECT user_id FROM admins").fetchall()
+    return set(ADMIN_IDS) | {int(row[0]) for row in rows}
+
+
+def add_admin(user_id: int, added_by: int) -> None:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute("INSERT OR IGNORE INTO admins(user_id, added_at, added_by) VALUES(?, ?, ?)", (user_id, datetime.now(timezone.utc).isoformat(timespec="seconds"), added_by))
+
+
+def remove_admin(user_id: int) -> None:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute("DELETE FROM admins WHERE user_id=?", (user_id,))
+
+
 def reserve_quest_prize(user_id: int, quest: dict) -> Optional[dict]:
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -485,7 +512,7 @@ async def award_quest_if_complete(bot: Bot, user_id: int) -> None:
 
 
 def database_snapshot() -> dict:
-    tables = ("reports", "drafts", "menu_messages", "quests", "quest_claims", "known_users", "bans")
+    tables = ("reports", "drafts", "menu_messages", "quests", "quest_claims", "known_users", "bans", "admins")
     result = {"format": "telegram_bug_bot_db", "version": 1, "tables": {}}
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.row_factory = sqlite3.Row
@@ -497,7 +524,7 @@ def database_snapshot() -> dict:
 def restore_database_snapshot(snapshot: dict) -> None:
     if snapshot.get("format") != "telegram_bug_bot_db" or snapshot.get("version") != 1 or not isinstance(snapshot.get("tables"), dict):
         raise ValueError("Неподдерживаемый формат резервной копии")
-    allowed = {"reports", "drafts", "menu_messages", "quests", "quest_claims", "known_users", "bans"}
+    allowed = {"reports", "drafts", "menu_messages", "quests", "quest_claims", "known_users", "bans", "admins"}
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.execute("BEGIN IMMEDIATE")
         for table in allowed:
@@ -720,12 +747,13 @@ async def send_menu(
 
 def form_text(report: Report, notice: Optional[str] = None) -> str:
     is_scam = report.report_type == "scam"
+    is_idea = report.report_type == "idea"
     topic_mark = "✅" if report.topic else "⬜️"
     description_mark = "✅" if report.description else "⬜️"
     photo_mark = "✅" if report.photos else ("⬜️" if is_scam else "➖")
-    report_name = "скам-репорта" if is_scam else "бага"
-    description_name = "скама" if is_scam else "бага"
-    topic_line = f"{topic_mark} Тема репорта*\n" if not is_scam else ""
+    report_name = "скам-репорта" if is_scam else ("идеи для обновления Мемгифта" if is_idea else "бага")
+    description_name = "скама" if is_scam else ("идеи" if is_idea else "бага")
+    topic_line = f"{topic_mark} Тема репорта*\n" if not is_scam and not is_idea else ""
     photo_label = "Скриншот*: " if is_scam else "Скриншот (необязательно): "
 
     text = (
@@ -749,7 +777,8 @@ def form_text(report: Report, notice: Optional[str] = None) -> str:
 
 def form_keyboard(report: Report) -> InlineKeyboardMarkup:
     is_scam = report.report_type == "scam"
-    rows = ([] if is_scam else [[
+    is_idea = report.report_type == "idea"
+    rows = ([] if is_scam or is_idea else [[
         InlineKeyboardButton(
             text=("✅ " if report.topic else "📂 ") + "Тема репорта*",
             callback_data="topic_menu",
@@ -758,8 +787,8 @@ def form_keyboard(report: Report) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(
                 text=("✅ " if report.description else "📝 ")
-                + ("Описание скама*" if is_scam else "Описание бага*"),
-                callback_data="description",
+                + ("Описание скама*" if is_scam else ("Текст идеи*" if is_idea else "Описание бага*")),
+                callback_data=f"description:{report.report_type}",
             )
         ],
         [
@@ -769,17 +798,17 @@ def form_keyboard(report: Report) -> InlineKeyboardMarkup:
                     if report.photos
                     else ("🖼️ Прикрепить скриншот*" if is_scam else "🖼️ Прикрепить скриншот (необязательно)")
                 ),
-                callback_data="photos",
+                callback_data=f"photos:{report.report_type}",
             )
         ],
     ]
 
-    if (report.topic or is_scam) and report.description and (report.photos or not is_scam):
+    if (report.topic or is_scam or is_idea) and report.description and (report.photos or not is_scam):
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="📨 Отправить скам-репорт" if is_scam else "📨 Отправить баг",
-                    callback_data="submit",
+                    text="📨 Отправить скам-репорт" if is_scam else ("💡 Отправить идею" if is_idea else "📨 Отправить баг"),
+                    callback_data=f"submit:{report.report_type}",
                 )
             ]
         )
@@ -796,6 +825,7 @@ def home_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
                 )
             ],
             [InlineKeyboardButton(text="🚨 Отправить скам-репорт", callback_data="home:scam")],
+            [InlineKeyboardButton(text="💡 Предложить идею для Мемгифта", callback_data="home:idea")],
             [InlineKeyboardButton(text="🏆 Квесты", callback_data="home:quests")],
             [
                 InlineKeyboardButton(
@@ -833,7 +863,17 @@ def admin_root_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="📚 История заявок", callback_data="admquest:history")],
         [InlineKeyboardButton(text="📤 Выписать БД", callback_data="admquest:db_export")],
         [InlineKeyboardButton(text="📥 Восстановить БД", callback_data="admquest:db_restore")],
+        [InlineKeyboardButton(text="📢 Рассылка", callback_data="admquest:broadcast_start")],
+        [InlineKeyboardButton(text="👮 Администраторы", callback_data="admquest:admins")],
         [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home:menu")],
+    ])
+
+
+def admin_manage_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Назначить администратора", callback_data="admquest:admin_add")],
+        [InlineKeyboardButton(text="➖ Снять администратора", callback_data="admquest:admin_remove")],
+        [InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admquest:panel")],
     ])
 
 
@@ -887,6 +927,7 @@ def quest_type_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🐛 Баг-репорты", callback_data="admquest:type:bug")],
         [InlineKeyboardButton(text="🚨 Скам-репорты", callback_data="admquest:type:scam")],
+        [InlineKeyboardButton(text="💡 Идеи для Мемгифта", callback_data="admquest:type:idea")],
         [InlineKeyboardButton(text="🎯 Без разницы", callback_data="admquest:type:any")],
         [InlineKeyboardButton(text="⬅️ В панель", callback_data="admquest:panel")],
     ])
@@ -901,6 +942,7 @@ def history_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="🚨 История скам-репортов", callback_data="history:scam")],
             [InlineKeyboardButton(text="🐛 История баг-репортов", callback_data="history:bug")],
+            [InlineKeyboardButton(text="💡 История идей для Мемгифта", callback_data="history:idea")],
             [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home:menu")],
         ]
     )
@@ -931,18 +973,18 @@ def topic_keyboard() -> InlineKeyboardMarkup:
         for index, topic in enumerate(TOPICS)
     ]
     rows.append(
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="form")]
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="form:bug")]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def back_keyboard() -> InlineKeyboardMarkup:
+def back_keyboard(report_type: str = "bug") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="⬅️ Назад",
-                    callback_data="form",
+                    callback_data=f"form:{report_type}",
                 )
             ]
         ]
@@ -1102,8 +1144,9 @@ async def collect_photos_later(
 def build_admin_caption(report_id: int, data: dict) -> str:
     username = f"@{data['username']}" if data.get("username") else "не указан"
     is_scam = data.get("report_type") == "scam"
-    title = "🚨 Новый скам-репорт" if is_scam else "🐛 Новый баг-репорт"
-    topic_line = f"📂 Тема: {data['topic']}\n" if not is_scam else ""
+    is_idea = data.get("report_type") == "idea"
+    title = "🚨 Новый скам-репорт" if is_scam else ("💡 Новая идея для обновления Мемгифта" if is_idea else "🐛 Новый баг-репорт")
+    topic_line = f"📂 Тема: {data['topic']}\n" if not is_scam and not is_idea else ""
     return (
         f"{title} #{report_id}\n"
         f"👤 От: {data['user_name']} ({username})\n"
@@ -1131,7 +1174,7 @@ async def send_report_to_admins(
     photos = data.get("photos") or []
     delivered = 0
 
-    for admin_id in (recipient_ids if recipient_ids is not None else ADMIN_IDS):
+    for admin_id in (recipient_ids if recipient_ids is not None else all_admin_ids()):
         try:
             review_keyboard = admin_review_keyboard(report_id)
             if photos and len(caption) <= 1024:
@@ -1221,8 +1264,8 @@ def decision_text(
 
 def build_history_text(items: list[dict], report_type: str) -> str:
     if not items:
-        return "📜 История скам-репортов пока пуста." if report_type == "scam" else "📜 История баг-репортов пока пуста."
-    chunks = ["📜 <b>Последние скам-репорты</b>" if report_type == "scam" else "📜 <b>Последние баг-репорты</b>"]
+        return {"scam": "📜 История скам-репортов пока пуста.", "idea": "📜 История идей для Мемгифта пока пуста."}.get(report_type, "📜 История баг-репортов пока пуста.")
+    chunks = ["📜 <b>Последние скам-репорты</b>" if report_type == "scam" else ("📜 <b>Последние идеи для Мемгифта</b>" if report_type == "idea" else "📜 <b>Последние баг-репорты</b>")]
     for item in items:
         status = STATUS_LABELS.get(item["status"], item["status"])
         emoji = STATUS_EMOJIS.get(item["status"], "ℹ️")
@@ -1306,6 +1349,15 @@ async def open_scam_flow(bot: Bot, user_id: int) -> None:
     await show_form(bot, user_id, report)
 
 
+async def open_idea_flow(bot: Bot, user_id: int) -> None:
+    report = get_active_report(user_id, "idea")
+    if report is None:
+        report = Report(report_type="idea")
+        reports[(user_id, "idea")] = report
+    report.mode = None
+    await show_form(bot, user_id, report)
+
+
 async def open_bug_form_direct(bot: Bot, user_id: int) -> None:
     report = get_active_report(user_id, "bug")
     if report is None:
@@ -1332,6 +1384,9 @@ async def start_command(
     if command.args and command.args.strip().lower() == "scam":
         await open_scam_flow(bot, user_id)
         return
+    if command.args and command.args.strip().lower() == "idea":
+        await open_idea_flow(bot, user_id)
+        return
 
     await cancel_photo_task(user_id)
     await send_menu(
@@ -1339,7 +1394,7 @@ async def start_command(
         user_id,
         "home",
         "🏠 Главное меню. Выберите действие:",
-        home_keyboard(message.from_user.id in ADMIN_IDS),
+        home_keyboard(is_admin(message.from_user.id)),
     )
 
 
@@ -1391,6 +1446,20 @@ async def scam_command(message: Message, bot: Bot) -> None:
         await open_scam_flow(bot, message.from_user.id)
 
 
+@router.message(Command("idea"))
+async def idea_command(message: Message, bot: Bot) -> None:
+    if not message.from_user:
+        return
+    if message.chat.type in {"group", "supergroup"}:
+        if not bot_username:
+            await message.reply("⚠️ Не удалось открыть форму. Попробуйте позже.")
+            return
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="сюда", url=f"https://t.me/{bot_username}?start=idea")]])
+        await message.reply("Если вы хотите предложить идею для обновления Мемгифта, нажмите сюда.", reply_markup=keyboard)
+    elif message.chat.type == "private":
+        await open_idea_flow(bot, message.from_user.id)
+
+
 @router.message(Command("cancel"))
 async def cancel_command(message: Message, bot: Bot) -> None:
     if message.chat.type != "private" or not message.from_user:
@@ -1398,7 +1467,7 @@ async def cancel_command(message: Message, bot: Bot) -> None:
 
     user_id = message.from_user.id
 
-    if user_id in ADMIN_IDS and user_id in admin_comments:
+    if is_admin(user_id) and user_id in admin_comments:
         pending = admin_comments.pop(user_id)
         try:
             await bot.edit_message_text(
@@ -1411,7 +1480,7 @@ async def cancel_command(message: Message, bot: Bot) -> None:
         return
 
     await cancel_photo_task(user_id)
-    active_types = [kind for kind in ("bug", "scam") if get_active_report(user_id, kind)]
+    active_types = [kind for kind in ("bug", "scam", "idea") if get_active_report(user_id, kind)]
     report_type = active_types[-1] if active_types else "bug"
     for kind in active_types:
         delete_draft(user_id, kind)
@@ -1420,13 +1489,14 @@ async def cancel_command(message: Message, bot: Bot) -> None:
     pending_bug_reset.discard(user_id)
     await delete_menus(bot, user_id, "report_bug")
     await delete_menus(bot, user_id, "report_scam")
+    await delete_menus(bot, user_id, "report_idea")
 
     await send_menu(
         bot,
         user_id,
         "home",
         "🏠 Главное меню. Выберите действие:",
-        home_keyboard(user_id in ADMIN_IDS),
+        home_keyboard(is_admin(user_id)),
     )
 
 
@@ -1452,7 +1522,7 @@ async def home_callback(
             user_id,
             "home",
             "🏠 Главное меню. Выберите действие:",
-            home_keyboard(user_id in ADMIN_IDS),
+            home_keyboard(is_admin(user_id)),
         )
 
     elif action == "report":
@@ -1460,6 +1530,9 @@ async def home_callback(
 
     elif action == "scam":
         await open_scam_flow(bot, user_id)
+
+    elif action == "idea":
+        await open_idea_flow(bot, user_id)
 
     elif action == "history":
         await cancel_photo_task(user_id)
@@ -1478,7 +1551,7 @@ async def home_callback(
         else:
             progress = quest_progress(user_id, quest)
             target = int(quest["required_count"])
-            kind = {"bug": "🐛 баг-репортам", "scam": "🚨 скам-репортам", "any": "📨 любым репортам"}.get(quest["report_type"], "репортам")
+            kind = {"bug": "🐛 баг-репортам", "scam": "🚨 скам-репортам", "idea": "💡 идеям для Мемгифта", "any": "📨 любым репортам"}.get(quest["report_type"], "репортам")
             filled = min(progress, target)
             bar = "" if target > 10 else "\n" + "🟩" * filled + "⬜️" * (target - filled)
             claims = get_quest_claim_count(quest["quest_key"])
@@ -1496,7 +1569,7 @@ async def home_callback(
 @router.callback_query(F.data.startswith("admquest:"))
 async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
     user_id = callback.from_user.id
-    if user_id not in ADMIN_IDS or callback.message is None or callback.message.chat.type != "private":
+    if not is_admin(user_id) or callback.message is None or callback.message.chat.type != "private":
         await callback.answer("⚠️ Недостаточно прав", show_alert=True)
         return
     action = callback.data.split(":", 1)[1]
@@ -1504,6 +1577,7 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         quest_admin_states.pop(user_id, None)
         ban_admin_states.pop(user_id, None)
         ban_targets.pop(user_id, None)
+        broadcast_drafts.pop(user_id, None)
         await send_menu(bot, user_id, "admin", "⚙️ <b>Панель администратора</b>\n\nВыберите действие.", admin_root_keyboard(), parse_mode="HTML")
     elif action == "clear":
         await send_menu(bot, user_id, "admin", "⚠️ <b>Удалить все данные?</b>\n\nБудут удалены все репорты, черновики, меню и активный квест. Это действие нельзя отменить.", clear_confirm_keyboard(), parse_mode="HTML")
@@ -1540,12 +1614,12 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         await send_menu(bot, user_id, "admin", "📋 <b>Условия квеста</b>\n\nСначала выберите, какие одобренные репорты засчитывать:", quest_type_keyboard(), parse_mode="HTML")
     elif action.startswith("type:"):
         report_type = action.split(":", 1)[1]
-        if report_type not in {"bug", "scam", "any"}:
+        if report_type not in {"bug", "scam", "idea", "any"}:
             await callback.answer("Неизвестный тип", show_alert=True); return
         draft = quest_drafts.setdefault(user_id, {"prize_text": None, "prize_photo_id": None})
         draft.update(report_type=report_type, conditions_ready=False)
         quest_admin_states[user_id] = "condition_count"
-        labels = {"bug": "баг-репортов", "scam": "скам-репортов", "any": "любых репортов"}
+        labels = {"bug": "баг-репортов", "scam": "скам-репортов", "idea": "идей для Мемгифта", "any": "любых репортов"}
         await send_menu(bot, user_id, "admin", f"🔢 Сколько одобренных {labels[report_type]} нужно?\n\nОтправьте целое число от 1 до 1000.", admin_back_keyboard())
     elif action == "conditions_done":
         draft = quest_drafts.get(user_id, {})
@@ -1643,13 +1717,49 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         ban_admin_states.pop(user_id, None)
         quest_admin_states[user_id] = "db_restore"
         await send_menu(bot, user_id, "admin", "📥 Отправьте файл резервной копии JSON или вставьте JSON-текст сообщением. Текущие данные будут заменены содержимым копии.", admin_back_keyboard())
+    elif action == "broadcast_start":
+        quest_admin_states[user_id] = "broadcast_text"
+        await send_menu(bot, user_id, "admin", "📢 Напишите текст рассылки одним сообщением.", admin_back_keyboard())
+    elif action == "broadcast_send":
+        text = broadcast_drafts.pop(user_id, None)
+        if not text:
+            await callback.answer("Текст рассылки не найден", show_alert=True)
+            return
+        quest_admin_states.pop(user_id, None)
+        sent = 0
+        failed = 0
+        for target_id in known_user_ids():
+            try:
+                await bot.send_message(target_id, text)
+                sent += 1
+            except TelegramRetryAfter as error:
+                await asyncio.sleep(error.retry_after)
+                try:
+                    await bot.send_message(target_id, text)
+                    sent += 1
+                except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter):
+                    failed += 1
+            except (TelegramForbiddenError, TelegramBadRequest):
+                failed += 1
+        await send_menu(bot, user_id, "admin", f"✅ Рассылка завершена. Доставлено: {sent}. Не доставлено: {failed}.", admin_root_keyboard())
+    elif action == "broadcast_cancel":
+        quest_admin_states.pop(user_id, None)
+        broadcast_drafts.pop(user_id, None)
+        await send_menu(bot, user_id, "admin", "Рассылка отменена.", admin_root_keyboard())
+    elif action == "admins":
+        dynamic_ids = sorted(all_admin_ids() - ADMIN_IDS)
+        body = "👮 <b>Администраторы</b>\n\n" + ("\n".join(f"🆔 <code>{admin_id}</code>" for admin_id in dynamic_ids) if dynamic_ids else "Дополнительных администраторов пока нет.")
+        await send_menu(bot, user_id, "admin", body, admin_manage_keyboard(), parse_mode="HTML")
+    elif action in {"admin_add", "admin_remove"}:
+        quest_admin_states[user_id] = "admin_add_id" if action == "admin_add" else "admin_remove_id"
+        await send_menu(bot, user_id, "admin", "🆔 Отправьте Telegram ID пользователя.", admin_back_keyboard())
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("adminhist:"))
 async def admin_history_callback(callback: CallbackQuery, bot: Bot) -> None:
     admin_id = callback.from_user.id
-    if admin_id not in ADMIN_IDS or callback.message is None or callback.message.chat.type != "private":
+    if not is_admin(admin_id) or callback.message is None or callback.message.chat.type != "private":
         await callback.answer("⚠️ Недостаточно прав", show_alert=True)
         return
     if callback.data == "adminhist:noop":
@@ -1674,7 +1784,7 @@ async def history_callback(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer()
         return
     report_type = callback.data.split(":", 1)[1]
-    if report_type not in {"bug", "scam"}:
+    if report_type not in {"bug", "scam", "idea"}:
         await callback.answer()
         return
     items = get_user_reports(callback.from_user.id, report_type)
@@ -1794,13 +1904,16 @@ async def topic_callback(
     await callback.answer()
 
 
-@router.callback_query(F.data == "form")
+@router.callback_query(F.data.startswith("form"))
 async def form_callback(
     callback: CallbackQuery,
     bot: Bot,
 ) -> None:
     user_id = callback.from_user.id
-    report = get_active_report(user_id, "scam") or get_active_report(user_id, "bug")
+    requested_type = callback.data.partition(":")[2]
+    report = get_active_report(user_id, requested_type) if requested_type in {"bug", "scam", "idea"} else None
+    if report is None:
+        report = next((get_active_report(user_id, kind) for kind in ("scam", "bug", "idea") if get_active_report(user_id, kind)), None)
 
     if report:
         report.mode = None
@@ -1810,15 +1923,14 @@ async def form_callback(
     await callback.answer()
 
 
-@router.callback_query(F.data == "description")
+@router.callback_query(F.data.startswith("description:"))
 async def description_callback(
     callback: CallbackQuery,
     bot: Bot,
 ) -> None:
     user_id = callback.from_user.id
-    report = next((reports.get((user_id, kind)) for kind in ("bug", "scam") if reports.get((user_id, kind)) and reports[(user_id, kind)].mode == "description"), None)
-    if report is None:
-        report = get_active_report(user_id, "bug") or get_active_report(user_id, "scam")
+    requested_type = callback.data.partition(":")[2]
+    report = get_active_report(user_id, requested_type) if requested_type in {"bug", "scam", "idea"} else None
 
     if report:
         report.mode = "description"
@@ -1827,23 +1939,24 @@ async def description_callback(
             bot,
             user_id,
             (
-                f"📝 Опишите {'скам' if report.report_type == 'scam' else 'баг'} одним сообщением. "
+                f"📝 Опишите {'скам' if report.report_type == 'scam' else ('идею для обновления Мемгифта' if report.report_type == 'idea' else 'баг')} одним сообщением. "
                 f"Максимум — {MAX_DESCRIPTION_LENGTH} символов."
             ),
-            back_keyboard(),
+            back_keyboard(report.report_type),
             report.report_type,
         )
 
     await callback.answer()
 
 
-@router.callback_query(F.data == "photos")
+@router.callback_query(F.data.startswith("photos:"))
 async def photos_callback(
     callback: CallbackQuery,
     bot: Bot,
 ) -> None:
     user_id = callback.from_user.id
-    report = get_active_report(user_id, "bug") or get_active_report(user_id, "scam")
+    requested_type = callback.data.partition(":")[2]
+    report = get_active_report(user_id, requested_type) if requested_type in {"bug", "scam", "idea"} else None
 
     if report:
         report.mode = "photos"
@@ -1858,7 +1971,7 @@ async def photos_callback(
                 "🖼️ Отправьте одно изображение. Можно прикрепить только один скриншот. "
                 "После отправки бот вернёт вас к форме."
             ),
-            back_keyboard(),
+            back_keyboard(report.report_type),
             report.report_type,
         )
 
@@ -1874,7 +1987,7 @@ async def photo_message(
         return
 
     user_id = message.from_user.id
-    if user_id in ADMIN_IDS and quest_admin_states.get(user_id) == "prize_photo":
+    if is_admin(user_id) and quest_admin_states.get(user_id) == "prize_photo":
         draft = quest_drafts.get(user_id)
         if not draft:
             quest_admin_states.pop(user_id, None)
@@ -1884,7 +1997,7 @@ async def photo_message(
         quest_admin_states.pop(user_id, None)
         await send_menu(bot, user_id, "admin", f"✅ Фото для награды #{draft.get('prize_rank', 1)} добавлено.", quest_prize_keyboard(current))
         return
-    report = next((reports.get((user_id, kind)) for kind in ("bug", "scam") if reports.get((user_id, kind)) and reports[(user_id, kind)].mode == "photos"), None)
+    report = next((reports.get((user_id, kind)) for kind in ("bug", "scam", "idea") if reports.get((user_id, kind)) and reports[(user_id, kind)].mode == "photos"), None)
     if not report:
         return
 
@@ -1920,7 +2033,7 @@ async def private_text_message(
     # Если администратор ожидается с комментарием, принимаем его текст.
     pending = admin_comments.get(user_id)
 
-    if user_id in ADMIN_IDS and pending:
+    if is_admin(user_id) and pending:
         comment = message.text.strip()
 
         if not comment:
@@ -1980,7 +2093,7 @@ async def private_text_message(
 
         return
 
-    if user_id in ADMIN_IDS and quest_admin_states.get(user_id) == "db_restore":
+    if is_admin(user_id) and quest_admin_states.get(user_id) == "db_restore":
         try:
             restore_database_snapshot(json.loads(message.text))
         except (ValueError, TypeError, json.JSONDecodeError) as error:
@@ -1991,14 +2104,55 @@ async def private_text_message(
         await send_menu(bot, user_id, "admin", "✅ БД восстановлена из JSON.", admin_root_keyboard())
         return
 
-    ban_state = ban_admin_states.get(user_id)
-    if user_id in ADMIN_IDS and ban_state == "user_id":
+    admin_state = quest_admin_states.get(user_id)
+    if is_admin(user_id) and admin_state == "broadcast_text":
+        text = message.text.strip()
+        if not text or len(text) > 4096:
+            await message.reply("⚠️ Текст должен содержать от 1 до 4096 символов.")
+            return
+        broadcast_drafts[user_id] = text
+        quest_admin_states[user_id] = "broadcast_confirm"
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📢 Начать рассылку", callback_data="admquest:broadcast_send")],
+            [InlineKeyboardButton(text="↩️ Отмена", callback_data="admquest:broadcast_cancel")],
+        ])
+        await send_menu(bot, user_id, "admin", f"Проверьте текст рассылки:\n\n{html.escape(text)}", keyboard, parse_mode="HTML")
+        return
+    if is_admin(user_id) and admin_state in {"admin_add_id", "admin_remove_id"}:
         raw_id = message.text.strip()
         if not raw_id.isdigit() or int(raw_id) <= 0:
             await message.reply("⚠️ Отправьте положительный числовой Telegram ID.")
             return
         target_id = int(raw_id)
-        if target_id in ADMIN_IDS:
+        if admin_state == "admin_add_id":
+            if is_admin(target_id):
+                await message.reply("Этот пользователь уже администратор.")
+                quest_admin_states.pop(user_id, None)
+                return
+            add_admin(target_id, user_id)
+            result = f"✅ Пользователь {target_id} назначен администратором."
+        else:
+            if target_id in ADMIN_IDS:
+                await message.reply("⚠️ Основного администратора снять нельзя.")
+                return
+            if not is_admin(target_id):
+                await message.reply("Этот ID не найден среди дополнительных администраторов.")
+                quest_admin_states.pop(user_id, None)
+                return
+            remove_admin(target_id)
+            result = f"✅ Полномочия администратора у пользователя {target_id} сняты."
+        quest_admin_states.pop(user_id, None)
+        await send_menu(bot, user_id, "admin", result, admin_manage_keyboard())
+        return
+
+    ban_state = ban_admin_states.get(user_id)
+    if is_admin(user_id) and ban_state == "user_id":
+        raw_id = message.text.strip()
+        if not raw_id.isdigit() or int(raw_id) <= 0:
+            await message.reply("⚠️ Отправьте положительный числовой Telegram ID.")
+            return
+        target_id = int(raw_id)
+        if target_id in all_admin_ids():
             await message.reply("⚠️ Нельзя забанить администратора бота.")
             return
         ban_targets[user_id] = target_id
@@ -2007,7 +2161,7 @@ async def private_text_message(
         return
 
     quest_state = quest_admin_states.get(user_id)
-    if user_id in ADMIN_IDS and quest_state == "quest_name":
+    if is_admin(user_id) and quest_state == "quest_name":
         name = message.text.strip()
         if not name or len(name) > 100:
             await message.reply("⚠️ Название должно содержать от 1 до 100 символов.")
@@ -2021,7 +2175,7 @@ async def private_text_message(
         quest_admin_states.pop(user_id, None)
         await send_menu(bot, user_id, "admin", f"✅ Название сохранено: <b>{html.escape(name)}</b>", admin_quest_keyboard(draft), parse_mode="HTML")
         return
-    if user_id in ADMIN_IDS and quest_state == "winners_limit":
+    if is_admin(user_id) and quest_state == "winners_limit":
         raw_count = message.text.strip()
         if not raw_count.isdigit() or not 1 <= int(raw_count) <= 10:
             await message.reply("⚠️ Введите число от 1 до 10.")
@@ -2038,7 +2192,7 @@ async def private_text_message(
         quest_admin_states.pop(user_id, None)
         await send_menu(bot, user_id, "admin", f"✅ Победителей: {raw_count}. Теперь заполните награды по порядку.", admin_quest_keyboard(draft))
         return
-    if user_id in ADMIN_IDS and quest_state == "prize_text":
+    if is_admin(user_id) and quest_state == "prize_text":
         text = message.text.strip()
         draft = quest_drafts.get(user_id)
         if not draft or not text:
@@ -2049,7 +2203,7 @@ async def private_text_message(
         quest_admin_states.pop(user_id, None)
         await send_menu(bot, user_id, "admin", f"✅ Текст награды #{draft.get('prize_rank', 1)} добавлен.", quest_prize_keyboard(current))
         return
-    if user_id in ADMIN_IDS and ban_state == "duration":
+    if is_admin(user_id) and ban_state == "duration":
         raw_duration = message.text.strip().lower()
         if raw_duration in {"навсегда", "навсегда!", "forever"}:
             duration = None
@@ -2065,7 +2219,7 @@ async def private_text_message(
         await send_menu(bot, user_id, "admin", f"✅ Пользователь <code>{target_id}</code> забанен {duration_text}.", ban_menu_keyboard(), parse_mode="HTML")
         return
 
-    if user_id in ADMIN_IDS and quest_state == "condition_count":
+    if is_admin(user_id) and quest_state == "condition_count":
         raw_count = message.text.strip()
         if not raw_count.isdigit() or not 1 <= int(raw_count) <= 1000:
             await message.reply("⚠️ Введите целое число от 1 до 1000.")
@@ -2079,9 +2233,9 @@ async def private_text_message(
             [InlineKeyboardButton(text="⬅️ В панель", callback_data="admquest:panel")],
         ]), parse_mode="HTML")
         return
-    report = next((reports.get((user_id, kind)) for kind in ("bug", "scam") if reports.get((user_id, kind)) and reports[(user_id, kind)].mode == "description"), None)
+    report = next((reports.get((user_id, kind)) for kind in ("bug", "scam", "idea") if reports.get((user_id, kind)) and reports[(user_id, kind)].mode == "description"), None)
     if report is None:
-        report = get_active_report(user_id, "bug") or get_active_report(user_id, "scam")
+        report = next((get_active_report(user_id, kind) for kind in ("bug", "scam", "idea") if get_active_report(user_id, kind)), None)
     if not report:
         return
 
@@ -2114,7 +2268,7 @@ async def private_text_message(
 
 @router.message(F.chat.type == "private", F.document)
 async def private_document_message(message: Message, bot: Bot) -> None:
-    if not message.from_user or message.from_user.id not in ADMIN_IDS or quest_admin_states.get(message.from_user.id) != "db_restore":
+    if not message.from_user or not is_admin(message.from_user.id) or quest_admin_states.get(message.from_user.id) != "db_restore":
         return
     if not message.document or not message.document.file_name.lower().endswith(".json"):
         await message.reply("⚠️ Пришлите JSON-файл резервной копии.")
@@ -2135,19 +2289,22 @@ async def private_document_message(message: Message, bot: Bot) -> None:
 # Отправка репорта
 # ---------------------------------------------------------------------------
 
-@router.callback_query(F.data == "submit")
+@router.callback_query(F.data.startswith("submit"))
 async def submit_callback(
     callback: CallbackQuery,
     bot: Bot,
 ) -> None:
     user_id = callback.from_user.id
-    report = next((reports.get((user_id, kind)) for kind in ("bug", "scam") if reports.get((user_id, kind)) and reports[(user_id, kind)].description), None)
+    requested_type = callback.data.partition(":")[2]
+    report = get_active_report(user_id, requested_type) if requested_type in {"bug", "scam", "idea"} else None
     if report is None:
-        report = get_active_report(user_id, "bug") or get_active_report(user_id, "scam")
+        report = next((reports.get((user_id, kind)) for kind in ("bug", "scam", "idea") if reports.get((user_id, kind)) and reports[(user_id, kind)].description), None)
+    if report is None:
+        report = next((get_active_report(user_id, kind) for kind in ("bug", "scam", "idea") if get_active_report(user_id, kind)), None)
 
     if not report or not report.description or (report.report_type == "scam" and not report.photos) or (report.report_type == "bug" and not report.topic):
         await callback.answer(
-            "⚠️ Сначала заполните обязательные поля и прикрепите изображение" if report and report.report_type == "scam" else "⚠️ Сначала заполните тему и описание",
+            "⚠️ Сначала заполните обязательные поля и прикрепите изображение" if report and report.report_type == "scam" else ("⚠️ Сначала напишите текст идеи" if report and report.report_type == "idea" else "⚠️ Сначала заполните тему и описание"),
             show_alert=True,
         )
         return
@@ -2199,7 +2356,7 @@ async def submit_callback(
         bot,
         user_id,
         "home",
-        f"✅ {'Скам-репорт' if report_type == 'scam' else 'Баг-репорт'} отправлен. Номер заявки: #{report_id}.",
+        f"✅ {'Скам-репорт' if report_type == 'scam' else ('Идея для Мемгифта' if report_type == 'idea' else 'Баг-репорт')} отправлен. Номер заявки: #{report_id}.",
         home_back_keyboard(),
     )
     await callback.answer("✅ Заявка отправлена")
@@ -2217,7 +2374,7 @@ async def admin_callback(
     admin_id = callback.from_user.id
 
     if (
-        admin_id not in ADMIN_IDS
+        not is_admin(admin_id)
         or callback.message is None
         or callback.message.chat.type != "private"
     ):
@@ -2348,9 +2505,9 @@ async def admin_callback(
     F.text.startswith("/"),
 )
 async def unknown_private_command(message: Message) -> None:
-    if message.from_user and message.from_user.id in ADMIN_IDS:
+    if message.from_user and is_admin(message.from_user.id):
         await message.reply(
-            "⚠️ Команда не распознана. Доступны /start, /bug, /scam и /cancel."
+            "⚠️ Команда не распознана. Доступны /start, /bug, /scam, /idea и /cancel."
         )
 
 
@@ -2358,7 +2515,7 @@ async def unknown_private_command(message: Message) -> None:
 async def private_other_message(message: Message) -> None:
     if (
         message.from_user
-        and message.from_user.id in ADMIN_IDS
+        and is_admin(message.from_user.id)
         and message.from_user.id in admin_comments
     ):
         await message.reply(
@@ -2390,6 +2547,7 @@ async def main() -> None:
             BotCommand(command="start", description="Главное меню"),
             BotCommand(command="bug", description="Отправить баг-репорт"),
             BotCommand(command="scam", description="Отправить скам-репорт"),
+            BotCommand(command="idea", description="Предложить идею для Мемгифта"),
             BotCommand(command="cancel", description="Отменить действие"),
         ],
         scope=BotCommandScopeAllPrivateChats(),
@@ -2398,6 +2556,7 @@ async def main() -> None:
         [
             BotCommand(command="bug", description="Сообщить о баге"),
             BotCommand(command="scam", description="Сообщить о скаме"),
+            BotCommand(command="idea", description="Предложить идею для Мемгифта"),
         ],
         scope=BotCommandScopeAllGroupChats(),
     )
@@ -2408,7 +2567,7 @@ async def main() -> None:
     logger.info(
         "Бот запущен как @%s. Администраторы: %s",
         bot_username,
-        sorted(ADMIN_IDS),
+        sorted(all_admin_ids()),
     )
 
     try:
