@@ -1,10 +1,12 @@
 import asyncio
 import copy
 import html
+import io
 import json
 import logging
 import os
 import sqlite3
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +19,9 @@ from aiogram.types import (
     BotCommand,
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
+    BufferedInputFile,
     CallbackQuery,
+    Document,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
@@ -215,10 +219,31 @@ def init_database() -> None:
                 required_count INTEGER NOT NULL,
                 prize_text TEXT,
                 prize_photo_id TEXT,
+                quest_name TEXT NOT NULL DEFAULT '',
+                winners_limit INTEGER NOT NULL DEFAULT 1,
+                prizes_json TEXT NOT NULL DEFAULT '[]',
+                quest_key TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             )
             """
         )
+        quest_columns = {row[1] for row in connection.execute("PRAGMA table_info(quests)")}
+        for column, definition in (
+            ("quest_name", "TEXT NOT NULL DEFAULT ''"),
+            ("winners_limit", "INTEGER NOT NULL DEFAULT 1"),
+            ("prizes_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("quest_key", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column not in quest_columns:
+                connection.execute(f"ALTER TABLE quests ADD COLUMN {column} {definition}")
+        connection.execute("CREATE TABLE IF NOT EXISTS quest_claims (id INTEGER PRIMARY KEY AUTOINCREMENT, quest_key TEXT NOT NULL DEFAULT '', user_id INTEGER NOT NULL, prize_rank INTEGER NOT NULL, claimed_at TEXT NOT NULL)")
+        claim_columns = {row[1] for row in connection.execute("PRAGMA table_info(quest_claims)")}
+        if "quest_key" not in claim_columns:
+            connection.execute("ALTER TABLE quest_claims ADD COLUMN quest_key TEXT NOT NULL DEFAULT ''")
+        connection.execute("CREATE TABLE IF NOT EXISTS known_users (user_id INTEGER PRIMARY KEY, first_seen_at TEXT NOT NULL)")
+        connection.execute("INSERT OR IGNORE INTO known_users(user_id, first_seen_at) SELECT user_id, created_at FROM reports")
+        connection.execute("INSERT OR IGNORE INTO known_users(user_id, first_seen_at) SELECT user_id, '' FROM drafts")
+        connection.execute("INSERT OR IGNORE INTO known_users(user_id, first_seen_at) SELECT user_id, '' FROM menu_messages")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS bans (
@@ -359,28 +384,43 @@ def clear_all_data() -> None:
         connection.execute("DELETE FROM drafts")
         connection.execute("DELETE FROM menu_messages")
         connection.execute("DELETE FROM quests")
+        connection.execute("DELETE FROM quest_claims")
+        connection.execute("DELETE FROM known_users")
         connection.execute("DELETE FROM bans")
         connection.execute("DELETE FROM sqlite_sequence WHERE name = 'reports'")
 
 
-def save_quest(quest: dict) -> None:
+def save_quest(quest: dict) -> str:
+    quest_key = str(uuid.uuid4())
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.execute(
-            """INSERT INTO quests(id, report_type, required_count, prize_text, prize_photo_id, created_at)
-               VALUES(1, ?, ?, ?, ?, ?)
+            """INSERT INTO quests(id, report_type, required_count, prize_text, prize_photo_id, quest_name, winners_limit, prizes_json, quest_key, created_at)
+               VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET report_type=excluded.report_type,
                  required_count=excluded.required_count, prize_text=excluded.prize_text,
-                 prize_photo_id=excluded.prize_photo_id, created_at=excluded.created_at""",
+                 prize_photo_id=excluded.prize_photo_id, quest_name=excluded.quest_name,
+                 winners_limit=excluded.winners_limit, prizes_json=excluded.prizes_json,
+                 quest_key=excluded.quest_key,
+                 created_at=excluded.created_at""",
             (quest["report_type"], quest["required_count"], quest.get("prize_text"),
-             quest.get("prize_photo_id"), datetime.now(timezone.utc).isoformat(timespec="microseconds")),
+             quest.get("prize_photo_id"), quest["quest_name"], quest["winners_limit"],
+             json.dumps(quest["prizes"], ensure_ascii=False), quest_key, datetime.now(timezone.utc).isoformat(timespec="microseconds")),
         )
+    return quest_key
 
 
 def get_quest() -> Optional[dict]:
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.row_factory = sqlite3.Row
         row = connection.execute("SELECT * FROM quests WHERE id = 1").fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    data = dict(row)
+    try:
+        data["prizes"] = json.loads(data.get("prizes_json") or "[]")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        data["prizes"] = []
+    return data
 
 
 def quest_progress(user_id: int, quest: dict) -> int:
@@ -392,6 +432,88 @@ def quest_progress(user_id: int, quest: dict) -> int:
             params,
         ).fetchone()
     return int(row[0])
+
+
+def get_quest_claim_count(quest_key: str) -> int:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        return int(connection.execute("SELECT COUNT(*) FROM quest_claims WHERE quest_key=?", (quest_key,)).fetchone()[0])
+
+
+def known_user_ids() -> list[int]:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        return [int(row[0]) for row in connection.execute("SELECT user_id FROM known_users").fetchall()]
+
+
+def reserve_quest_prize(user_id: int, quest: dict) -> Optional[dict]:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        current = connection.execute("SELECT quest_key, winners_limit, prizes_json FROM quests WHERE id=1").fetchone()
+        if not current or current[0] != quest.get("quest_key"):
+            return None
+        already = connection.execute("SELECT 1 FROM quest_claims WHERE quest_key=? AND user_id=?", (current[0], user_id)).fetchone()
+        if already:
+            return None
+        rank = int(connection.execute("SELECT COUNT(*) FROM quest_claims WHERE quest_key=?", (current[0],)).fetchone()[0]) + 1
+        if rank > int(current[1]):
+            return None
+        prizes = json.loads(current[2] or "[]")
+        connection.execute("INSERT INTO quest_claims(quest_key, user_id, prize_rank, claimed_at) VALUES(?, ?, ?, ?)", (current[0], user_id, rank, datetime.now(timezone.utc).isoformat(timespec="microseconds")))
+        if rank >= int(current[1]):
+            connection.execute("DELETE FROM quests WHERE id=1")
+    return {"rank": rank, "prize": prizes[rank - 1] if rank <= len(prizes) else {}}
+
+
+async def award_quest_if_complete(bot: Bot, user_id: int) -> None:
+    quest = get_quest()
+    if not quest or quest_progress(user_id, quest) < int(quest["required_count"]):
+        return
+    award = reserve_quest_prize(user_id, quest)
+    if not award:
+        return
+    prize = award["prize"]
+    message = f"🏆 Поздравляем! Вы выполнили конкурс «{quest['quest_name']}» и заняли {award['rank']}-е место."
+    prize_text = (prize.get("text") or "").strip()
+    photo_id = prize.get("photo_id")
+    try:
+        if photo_id:
+            await bot.send_photo(user_id, photo_id, caption=("🎁 " + prize_text)[:1024] if prize_text else f"🎁 Награда #{award['rank']}")
+            await bot.send_message(user_id, message)
+        else:
+            await bot.send_message(user_id, message + ("\n\n🎁 " + prize_text if prize_text else ""))
+    except TelegramForbiddenError:
+        logger.warning("Не удалось отправить награду пользователю %s", user_id)
+
+
+def database_snapshot() -> dict:
+    tables = ("reports", "drafts", "menu_messages", "quests", "quest_claims", "known_users", "bans")
+    result = {"format": "telegram_bug_bot_db", "version": 1, "tables": {}}
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        for table in tables:
+            result["tables"][table] = [dict(row) for row in connection.execute(f"SELECT * FROM {table}").fetchall()]
+    return result
+
+
+def restore_database_snapshot(snapshot: dict) -> None:
+    if snapshot.get("format") != "telegram_bug_bot_db" or snapshot.get("version") != 1 or not isinstance(snapshot.get("tables"), dict):
+        raise ValueError("Неподдерживаемый формат резервной копии")
+    allowed = {"reports", "drafts", "menu_messages", "quests", "quest_claims", "known_users", "bans"}
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for table in allowed:
+            columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+            connection.execute(f"DELETE FROM {table}")
+            rows = snapshot["tables"].get(table, [])
+            if not isinstance(rows, list):
+                raise ValueError(f"Некорректная таблица {table}")
+            for row in rows:
+                if not isinstance(row, dict) or set(row) - set(columns):
+                    raise ValueError(f"Некорректная запись в таблице {table}")
+                names = list(row)
+                if names:
+                    placeholders = ",".join("?" for _ in names)
+                    connection.execute(f"INSERT INTO {table} ({','.join(names)}) VALUES ({placeholders})", [row[name] for name in names])
+        connection.execute("DELETE FROM sqlite_sequence WHERE name IN ('reports','quest_claims')")
 
 
 def save_ban(user_id: int, duration_minutes: Optional[int], admin_id: int) -> None:
@@ -435,9 +557,8 @@ def unban_user(user_id: int) -> None:
 def get_admin_history() -> tuple[list[dict], list[dict]]:
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.row_factory = sqlite3.Row
-        approved = connection.execute("SELECT id, status FROM reports WHERE status = 'approved' ORDER BY decided_at DESC, id DESC LIMIT 3").fetchall()
-        other = connection.execute("SELECT id, status FROM reports WHERE status != 'approved' ORDER BY id DESC").fetchall()
-    return [dict(row) for row in approved], [dict(row) for row in other]
+        unreviewed = connection.execute("SELECT id, status FROM reports WHERE status = 'pending' ORDER BY id DESC").fetchall()
+    return [], [dict(row) for row in unreviewed]
 
 
 def get_report(report_id: int) -> Optional[dict]:
@@ -515,6 +636,7 @@ def menu_ids(user_id: int, menu_kind: str) -> list[int]:
 
 def track_menu(user_id: int, menu_kind: str, message_id: int) -> None:
     with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute("INSERT OR IGNORE INTO known_users(user_id, first_seen_at) VALUES(?, ?)", (user_id, datetime.now(timezone.utc).isoformat(timespec="seconds")))
         connection.execute(
             """
             INSERT OR IGNORE INTO menu_messages(
@@ -689,12 +811,14 @@ def home_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
 
 def admin_quest_keyboard(quest: Optional[dict] = None) -> InlineKeyboardMarkup:
     conditions = "✅ Условия" if quest and quest.get("conditions_ready") else "📋 Условия"
-    prize_done = bool(quest and quest.get("prize_ready"))
+    prize_done = bool(quest and quest.get("prizes_ready"))
     rows = [
+        [InlineKeyboardButton(text="🏷 Название конкурса", callback_data="admquest:name")],
         [InlineKeyboardButton(text=conditions, callback_data="admquest:conditions")],
-        [InlineKeyboardButton(text=("✅ Приз" if prize_done else "🎁 Приз"), callback_data="admquest:prize")],
+        [InlineKeyboardButton(text="🎟 Указать количество выигрышей", callback_data="admquest:winners")],
+        [InlineKeyboardButton(text=("✅ Награды" if prize_done else "🎁 Награды победителям"), callback_data="admquest:prize")],
     ]
-    ready = bool(quest and quest.get("required_count") and quest.get("conditions_ready") and prize_done)
+    ready = bool(quest and quest.get("quest_name") and quest.get("required_count") and quest.get("conditions_ready") and quest.get("winners_limit") and prize_done)
     rows.append([InlineKeyboardButton(text="🚀 Создать квест" if ready else "🔒 Создать квест", callback_data="admquest:create")])
     rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="home:menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -707,6 +831,8 @@ def admin_root_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🗑 Удалить квест", callback_data="admquest:delete_quest")],
         [InlineKeyboardButton(text="🚫 Бан / разбан", callback_data="admquest:ban_menu")],
         [InlineKeyboardButton(text="📚 История заявок", callback_data="admquest:history")],
+        [InlineKeyboardButton(text="📤 Выписать БД", callback_data="admquest:db_export")],
+        [InlineKeyboardButton(text="📥 Восстановить БД", callback_data="admquest:db_restore")],
         [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home:menu")],
     ])
 
@@ -727,12 +853,10 @@ def unban_keyboard(bans: list[dict]) -> InlineKeyboardMarkup:
 
 def admin_history_keyboard(approved: list[dict], other: list[dict]) -> InlineKeyboardMarkup:
     rows = []
-    if approved:
-        rows.append([InlineKeyboardButton(text="✅ Одобренные", callback_data="adminhist:noop")])
-        rows.extend([[InlineKeyboardButton(text=f"#{row['id']}", callback_data=f"adminhist:open:{row['id']}")] for row in approved])
     if other:
-        rows.append([InlineKeyboardButton(text="⏳ Ожидают решения / отклонены", callback_data="adminhist:noop")])
-        rows.extend([[InlineKeyboardButton(text=f"#{row['id']}", callback_data=f"adminhist:open:{row['id']}")] for row in other])
+        rows.append([InlineKeyboardButton(text="⏳ Ожидают рассмотрения", callback_data="adminhist:noop")])
+        buttons = [InlineKeyboardButton(text=f"#{row['id']}", callback_data=f"adminhist:open:{row['id']}") for row in other]
+        rows.extend([buttons[index:index + 2] for index in range(0, len(buttons), 2)])
     rows.append([InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admquest:panel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -753,7 +877,7 @@ def quest_prize_keyboard(draft: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🖼️ Прикрепить фото", callback_data="admquest:prize_photo")],
         [InlineKeyboardButton(text="✍️ Добавить текст", callback_data="admquest:prize_text")],
     ]
-    if draft.get("prize_text") or draft.get("prize_photo_id"):
+    if draft.get("text") or draft.get("photo_id"):
         rows.append([InlineKeyboardButton(text="✅ Завершить заполнение приза", callback_data="admquest:prize_done")])
     rows.append([InlineKeyboardButton(text="⬅️ В панель", callback_data="admquest:panel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1357,10 +1481,13 @@ async def home_callback(
             kind = {"bug": "🐛 баг-репортам", "scam": "🚨 скам-репортам", "any": "📨 любым репортам"}.get(quest["report_type"], "репортам")
             filled = min(progress, target)
             bar = "" if target > 10 else "\n" + "🟩" * filled + "⬜️" * (target - filled)
-            body = (f"🏆 <b>Квест: активный</b>\n\n"
+            claims = get_quest_claim_count(quest["quest_key"])
+            remaining_prizes = max(0, int(quest["winners_limit"]) - claims)
+            body = (f"🏆 <b>{html.escape(quest.get('quest_name') or 'Активный конкурс')}</b>\n\n"
                     f"📌 Условие: получить одобрение {target} {kind}.\n"
                     f"📊 Ваш прогресс: <b>{min(progress, target)}/{target}</b>{bar}\n\n"
-                    "🎁 <b>Награда будет указана при выполнении квеста.</b>")
+                    f"🎟 Забрано призов: <b>{claims}/{quest['winners_limit']}</b>\n"
+                    f"🏅 Осталось призов: <b>{remaining_prizes}</b>")
             await send_menu(bot, user_id, "quests", body, quest_public_keyboard(), parse_mode="HTML")
 
     await callback.answer()
@@ -1397,8 +1524,17 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         if get_quest():
             await callback.answer("Сначала удалите текущий квест — активный квест может быть только один.", show_alert=True)
             return
-        quest_drafts[user_id] = {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None}
+        quest_drafts[user_id] = {"quest_name": None, "report_type": None, "required_count": None, "conditions_ready": False, "winners_limit": None, "prizes": [], "prize_rank": 1, "prizes_ready": False}
         await send_menu(bot, user_id, "admin", "🏆 <b>Конструктор квеста</b>\n\n1. Задайте условия\n2. Заполните приз\n3. Создайте квест", admin_quest_keyboard(quest_drafts[user_id]), parse_mode="HTML")
+    elif action == "name":
+        quest_admin_states[user_id] = "quest_name"
+        await send_menu(bot, user_id, "admin", "🏷 Напишите название конкурса. Оно будет показано пользователям жирным шрифтом.", admin_back_keyboard())
+    elif action == "winners":
+        draft = quest_drafts.get(user_id)
+        if not draft:
+            await callback.answer("Сначала нажмите «Создать квест»", show_alert=True); return
+        quest_admin_states[user_id] = "winners_limit"
+        await send_menu(bot, user_id, "admin", "🎟 Сколько победителей может получить награду? Введите число от 1 до 10.", admin_back_keyboard())
     elif action == "conditions":
         quest_drafts.setdefault(user_id, {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None})
         await send_menu(bot, user_id, "admin", "📋 <b>Условия квеста</b>\n\nСначала выберите, какие одобренные репорты засчитывать:", quest_type_keyboard(), parse_mode="HTML")
@@ -1416,10 +1552,16 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         if not draft.get("required_count"):
             await callback.answer("Сначала задайте условия", show_alert=True); return
         draft["conditions_ready"] = True
-        await send_menu(bot, user_id, "admin", "✅ Условия сохранены.\n🎁 Количество призов: 1 (пока доступен только один).", admin_quest_keyboard(draft))
+        await send_menu(bot, user_id, "admin", "✅ Условия сохранены.", admin_quest_keyboard(draft))
     elif action == "prize":
-        draft = quest_drafts.setdefault(user_id, {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None})
-        await send_menu(bot, user_id, "admin", "🎁 <b>Заполнение приза</b>\n\nДобавьте текст, фото или оба варианта. Чтобы продолжить, нужен хотя бы один.", quest_prize_keyboard(draft), parse_mode="HTML")
+        draft = quest_drafts.get(user_id)
+        if not draft or not draft.get("winners_limit"):
+            await callback.answer("Сначала укажите количество выигрышей", show_alert=True); return
+        rank = int(draft.get("prize_rank", 1))
+        if rank > draft["winners_limit"]:
+            await callback.answer("Все награды уже заполнены", show_alert=True); return
+        draft.setdefault("current_prize", {"text": None, "photo_id": None})
+        await send_menu(bot, user_id, "admin", f"🎁 <b>Напишите награду для {rank}-го выигравшего</b>\n\nДобавьте изображение, текст или оба варианта.", quest_prize_keyboard(draft["current_prize"]), parse_mode="HTML")
     elif action == "prize_photo":
         quest_admin_states[user_id] = "prize_photo"
         await send_menu(bot, user_id, "admin", "🖼️ Отправьте одно фото приза.", admin_back_keyboard())
@@ -1428,18 +1570,32 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         await send_menu(bot, user_id, "admin", "✍️ Отправьте текст приза одним сообщением (до 1000 символов).", admin_back_keyboard())
     elif action == "prize_done":
         draft = quest_drafts.get(user_id, {})
-        if not (draft.get("prize_text") or draft.get("prize_photo_id")):
+        current = draft.get("current_prize", {})
+        if not (current.get("text") or current.get("photo_id")):
             await callback.answer("Добавьте текст или фото", show_alert=True); return
-        draft["prize_ready"] = True
-        await send_menu(bot, user_id, "admin", "✅ Приз заполнен.", admin_quest_keyboard(draft))
+        draft.setdefault("prizes", []).append(current)
+        draft["prize_rank"] = int(draft.get("prize_rank", 1)) + 1
+        draft.pop("current_prize", None)
+        draft["prizes_ready"] = len(draft["prizes"]) >= int(draft.get("winners_limit", 0))
+        if draft["prizes_ready"]:
+            await send_menu(bot, user_id, "admin", "✅ Все награды заполнены.", admin_quest_keyboard(draft))
+        else:
+            rank = draft["prize_rank"]
+            await send_menu(bot, user_id, "admin", f"✅ Награда сохранена. Теперь напишите награду для {rank}-го выигравшего.", quest_prize_keyboard({}))
     elif action == "create":
         draft = quest_drafts.get(user_id, {})
-        if not (draft.get("conditions_ready") and draft.get("required_count") and (draft.get("prize_text") or draft.get("prize_photo_id"))):
+        if not (draft.get("quest_name") and draft.get("conditions_ready") and draft.get("required_count") and draft.get("prizes_ready")):
             await callback.answer("Сначала завершите условия и заполните приз", show_alert=True); return
         if get_quest():
             await callback.answer("Уже есть активный квест. Удалите его перед публикацией нового.", show_alert=True); return
         save_quest(draft)
         quest_drafts.pop(user_id, None)
+        notice = f"🏆 Появился новый конкурс: <b>{html.escape(draft['quest_name'])}</b>. Загляните во вкладку «Квесты» в главном меню."
+        for target_id in known_user_ids():
+            try:
+                await bot.send_message(target_id, notice, parse_mode="HTML")
+            except TelegramForbiddenError:
+                pass
         await send_menu(bot, user_id, "admin", "🎉 <b>Квест опубликован!</b> Он уже доступен пользователям в разделе «Квесты».", admin_root_keyboard(), parse_mode="HTML")
     elif action == "delete_quest":
         if not get_quest():
@@ -1473,13 +1629,20 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         await send_menu(bot, user_id, "admin", f"✅ Пользователь {target_id} разбанен.\n\nЗабаненных: {len(bans)}", unban_keyboard(bans))
     elif action == "history":
         approved, other = get_admin_history()
-        lines = ["📚 <b>История заявок</b>", "", "✅ Одобренные — последние 3:"]
-        lines.extend(f"#{row['id']}" for row in approved)
-        lines.extend(["", "⏳ Все не одобренные:"])
+        lines = ["📚 <b>Нерассмотренные заявки</b>", "", "Нажмите номер, чтобы открыть заявку:"]
         lines.extend(f"#{row['id']}" for row in other)
-        if not approved and not other:
+        if not other:
             lines.append("Заявок пока нет.")
         await send_menu(bot, user_id, "admin", "\n".join(lines), admin_history_keyboard(approved, other), parse_mode="HTML")
+    elif action == "db_export":
+        payload = json.dumps(database_snapshot(), ensure_ascii=False, indent=2).encode("utf-8")
+        await bot.send_document(user_id, BufferedInputFile(payload, filename="telegram_bot_database_backup.json"), caption="📤 Полная резервная копия БД. Для восстановления отправьте этот JSON-файл через «Восстановить БД».")
+        await callback.answer("✅ Резервная копия сформирована")
+        return
+    elif action == "db_restore":
+        ban_admin_states.pop(user_id, None)
+        quest_admin_states[user_id] = "db_restore"
+        await send_menu(bot, user_id, "admin", "📥 Отправьте файл резервной копии JSON или вставьте JSON-текст сообщением. Текущие данные будут заменены содержимым копии.", admin_back_keyboard())
     await callback.answer()
 
 
@@ -1712,10 +1875,14 @@ async def photo_message(
 
     user_id = message.from_user.id
     if user_id in ADMIN_IDS and quest_admin_states.get(user_id) == "prize_photo":
-        draft = quest_drafts.setdefault(user_id, {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None})
-        draft["prize_photo_id"] = message.photo[-1].file_id
+        draft = quest_drafts.get(user_id)
+        if not draft:
+            quest_admin_states.pop(user_id, None)
+            return
+        current = draft.setdefault("current_prize", {"text": None, "photo_id": None})
+        current["photo_id"] = message.photo[-1].file_id
         quest_admin_states.pop(user_id, None)
-        await send_menu(bot, user_id, "admin", "✅ Фото приза добавлено.", quest_prize_keyboard(draft))
+        await send_menu(bot, user_id, "admin", f"✅ Фото для награды #{draft.get('prize_rank', 1)} добавлено.", quest_prize_keyboard(current))
         return
     report = next((reports.get((user_id, kind)) for kind in ("bug", "scam") if reports.get((user_id, kind)) and reports[(user_id, kind)].mode == "photos"), None)
     if not report:
@@ -1773,6 +1940,8 @@ async def private_text_message(
             pending.decision,
             comment,
         )
+        if pending.decision == "approved":
+            await award_quest_if_complete(bot, int(data["user_id"]))
 
         await edit_admin_message(
             bot,
@@ -1811,6 +1980,17 @@ async def private_text_message(
 
         return
 
+    if user_id in ADMIN_IDS and quest_admin_states.get(user_id) == "db_restore":
+        try:
+            restore_database_snapshot(json.loads(message.text))
+        except (ValueError, TypeError, json.JSONDecodeError) as error:
+            await message.reply(f"⚠️ Не удалось восстановить БД: {error}")
+            return
+        quest_admin_states.pop(user_id, None)
+        reports.clear()
+        await send_menu(bot, user_id, "admin", "✅ БД восстановлена из JSON.", admin_root_keyboard())
+        return
+
     ban_state = ban_admin_states.get(user_id)
     if user_id in ADMIN_IDS and ban_state == "user_id":
         raw_id = message.text.strip()
@@ -1824,6 +2004,50 @@ async def private_text_message(
         ban_targets[user_id] = target_id
         ban_admin_states[user_id] = "duration"
         await send_menu(bot, user_id, "admin", f"⏱ Укажите срок бана для пользователя <code>{target_id}</code>: число минут или слово «навсегда».", admin_back_keyboard(), parse_mode="HTML")
+        return
+
+    quest_state = quest_admin_states.get(user_id)
+    if user_id in ADMIN_IDS and quest_state == "quest_name":
+        name = message.text.strip()
+        if not name or len(name) > 100:
+            await message.reply("⚠️ Название должно содержать от 1 до 100 символов.")
+            return
+        draft = quest_drafts.get(user_id)
+        if not draft:
+            await message.reply("Сначала откройте создание конкурса.")
+            quest_admin_states.pop(user_id, None)
+            return
+        draft["quest_name"] = name
+        quest_admin_states.pop(user_id, None)
+        await send_menu(bot, user_id, "admin", f"✅ Название сохранено: <b>{html.escape(name)}</b>", admin_quest_keyboard(draft), parse_mode="HTML")
+        return
+    if user_id in ADMIN_IDS and quest_state == "winners_limit":
+        raw_count = message.text.strip()
+        if not raw_count.isdigit() or not 1 <= int(raw_count) <= 10:
+            await message.reply("⚠️ Введите число от 1 до 10.")
+            return
+        draft = quest_drafts.get(user_id)
+        if not draft:
+            await message.reply("Сначала откройте создание конкурса.")
+            quest_admin_states.pop(user_id, None)
+            return
+        draft["winners_limit"] = int(raw_count)
+        draft["prizes"] = []
+        draft["prize_rank"] = 1
+        draft["prizes_ready"] = False
+        quest_admin_states.pop(user_id, None)
+        await send_menu(bot, user_id, "admin", f"✅ Победителей: {raw_count}. Теперь заполните награды по порядку.", admin_quest_keyboard(draft))
+        return
+    if user_id in ADMIN_IDS and quest_state == "prize_text":
+        text = message.text.strip()
+        draft = quest_drafts.get(user_id)
+        if not draft or not text:
+            await message.reply("⚠️ Добавьте непустой текст награды.")
+            return
+        current = draft.setdefault("current_prize", {"text": None, "photo_id": None})
+        current["text"] = text[:1000]
+        quest_admin_states.pop(user_id, None)
+        await send_menu(bot, user_id, "admin", f"✅ Текст награды #{draft.get('prize_rank', 1)} добавлен.", quest_prize_keyboard(current))
         return
     if user_id in ADMIN_IDS and ban_state == "duration":
         raw_duration = message.text.strip().lower()
@@ -1841,7 +2065,6 @@ async def private_text_message(
         await send_menu(bot, user_id, "admin", f"✅ Пользователь <code>{target_id}</code> забанен {duration_text}.", ban_menu_keyboard(), parse_mode="HTML")
         return
 
-    quest_state = quest_admin_states.get(user_id)
     if user_id in ADMIN_IDS and quest_state == "condition_count":
         raw_count = message.text.strip()
         if not raw_count.isdigit() or not 1 <= int(raw_count) <= 1000:
@@ -1851,22 +2074,11 @@ async def private_text_message(
         draft["required_count"] = int(raw_count)
         draft["conditions_ready"] = False
         quest_admin_states.pop(user_id, None)
-        await send_menu(bot, user_id, "admin", f"🔢 Нужно одобрение репортов: <b>{raw_count}</b>\n🎁 Количество призов: <b>1</b> (пока доступен только один).\n\nНажмите «Ок», чтобы завершить условия.", InlineKeyboardMarkup(inline_keyboard=[
+        await send_menu(bot, user_id, "admin", f"🔢 Нужно одобрение репортов: <b>{raw_count}</b>\n\nНажмите «Ок», чтобы завершить условия.", InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ Ок, условия готовы", callback_data="admquest:conditions_done")],
             [InlineKeyboardButton(text="⬅️ В панель", callback_data="admquest:panel")],
         ]), parse_mode="HTML")
         return
-    if user_id in ADMIN_IDS and quest_state == "prize_text":
-        text = message.text.strip()
-        if not text:
-            await message.reply("⚠️ Текст приза не может быть пустым.")
-            return
-        draft = quest_drafts.setdefault(user_id, {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None})
-        draft["prize_text"] = text[:1000]
-        quest_admin_states.pop(user_id, None)
-        await send_menu(bot, user_id, "admin", "✅ Текст приза добавлен.", quest_prize_keyboard(draft))
-        return
-
     report = next((reports.get((user_id, kind)) for kind in ("bug", "scam") if reports.get((user_id, kind)) and reports[(user_id, kind)].mode == "description"), None)
     if report is None:
         report = get_active_report(user_id, "bug") or get_active_report(user_id, "scam")
@@ -1898,6 +2110,25 @@ async def private_text_message(
 
     elif report.mode == "photos":
         await message.reply("🖼️ Прикрепите изображение сообщением или нажмите /cancel.")
+
+
+@router.message(F.chat.type == "private", F.document)
+async def private_document_message(message: Message, bot: Bot) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS or quest_admin_states.get(message.from_user.id) != "db_restore":
+        return
+    if not message.document or not message.document.file_name.lower().endswith(".json"):
+        await message.reply("⚠️ Пришлите JSON-файл резервной копии.")
+        return
+    file_info = await bot.get_file(message.document.file_id)
+    stream = await bot.download_file(file_info.file_path)
+    try:
+        restore_database_snapshot(json.loads(stream.getvalue().decode("utf-8")))
+    except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        await message.reply(f"⚠️ Не удалось восстановить БД: {error}")
+        return
+    quest_admin_states.pop(message.from_user.id, None)
+    reports.clear()
+    await send_menu(bot, message.from_user.id, "admin", "✅ БД восстановлена из резервной копии.", admin_root_keyboard())
 
 
 # ---------------------------------------------------------------------------
@@ -2014,7 +2245,7 @@ async def admin_callback(
         report_id = int(parts[3])
         data = get_report(report_id)
 
-        if not data or data["status"] not in {"pending", "rejected"}:
+        if not data or data["status"] != "pending":
             await callback.answer(
                 "⚠️ Заявка уже обработана или удалена из истории",
                 show_alert=True,
@@ -2035,7 +2266,7 @@ async def admin_callback(
         report_id = int(parts[3])
         data = get_report(report_id)
 
-        if not data or data["status"] not in {"pending", "rejected"}:
+        if not data or data["status"] != "pending":
             await callback.answer(
                 "⚠️ Заявка уже обработана или удалена",
                 show_alert=True,
@@ -2065,6 +2296,8 @@ async def admin_callback(
 
         else:
             set_decision(report_id, decision, None)
+            if decision == "approved":
+                await award_quest_if_complete(bot, int(data["user_id"]))
             await edit_admin_message(
                 bot,
                 callback.message.chat.id,
