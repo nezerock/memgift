@@ -21,6 +21,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    FSInputFile,
     Message,
 )
 from dotenv import load_dotenv
@@ -43,6 +44,15 @@ DATABASE_PATH = Path(
         str(Path(__file__).with_name("reports.sqlite3")),
     )
 )
+MENU_ASSET_DIR = Path(__file__).with_name("menu_assets")
+MENU_IMAGE_FILES = {
+    "home": "main_menu.png",
+    "report_bug": "bug_report.png",
+    "report_scam": "scam_report.png",
+    "quests": "quest.png",
+    "admin": "admin_panel.png",
+    "history": "history.png",
+}
 
 TOPICS = (
     "Баг в маркете",
@@ -72,6 +82,35 @@ logger = logging.getLogger("bug_report_bot")
 router = Router()
 
 
+async def ban_guard(handler, event, data):
+    user = getattr(event, "from_user", None)
+    if user is None or user.id in ADMIN_IDS:
+        return await handler(event, data)
+    ban = active_ban(user.id)
+    if not ban:
+        return await handler(event, data)
+    if ban["banned_until"] is None:
+        remaining = "навсегда"
+    else:
+        seconds = max(0, int((datetime.fromisoformat(ban["banned_until"]) - datetime.now(timezone.utc)).total_seconds()))
+        minutes = (seconds + 59) // 60
+        days, left = divmod(minutes, 1440)
+        hours, mins = divmod(left, 60)
+        remaining = (f"{days} дн. " if days else "") + (f"{hours} ч. " if hours else "") + f"{mins} мин."
+    text = f"⛔ Вы были забанены. Осталось: {remaining}."
+    if isinstance(event, CallbackQuery):
+        if event.message:
+            await event.message.answer(text)
+        await event.answer("⛔ Доступ ограничен", show_alert=True)
+    elif isinstance(event, Message):
+        await event.answer(text)
+    return None
+
+
+router.message.outer_middleware(ban_guard)
+router.callback_query.outer_middleware(ban_guard)
+
+
 @dataclass
 class Report:
     topic: Optional[str] = None
@@ -97,6 +136,8 @@ admin_comments: dict[int, AdminComment] = {}
 pending_bug_reset: set[int] = set()
 quest_admin_states: dict[int, str] = {}
 quest_drafts: dict[int, dict] = {}
+ban_admin_states: dict[int, str] = {}
+ban_targets: dict[int, int] = {}
 bot_username: Optional[str] = None
 
 
@@ -175,6 +216,16 @@ def init_database() -> None:
                 prize_text TEXT,
                 prize_photo_id TEXT,
                 created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bans (
+                user_id INTEGER PRIMARY KEY,
+                banned_until TEXT,
+                created_at TEXT NOT NULL,
+                created_by INTEGER NOT NULL
             )
             """
         )
@@ -308,6 +359,7 @@ def clear_all_data() -> None:
         connection.execute("DELETE FROM drafts")
         connection.execute("DELETE FROM menu_messages")
         connection.execute("DELETE FROM quests")
+        connection.execute("DELETE FROM bans")
         connection.execute("DELETE FROM sqlite_sequence WHERE name = 'reports'")
 
 
@@ -320,7 +372,7 @@ def save_quest(quest: dict) -> None:
                  required_count=excluded.required_count, prize_text=excluded.prize_text,
                  prize_photo_id=excluded.prize_photo_id, created_at=excluded.created_at""",
             (quest["report_type"], quest["required_count"], quest.get("prize_text"),
-             quest.get("prize_photo_id"), datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")),
+             quest.get("prize_photo_id"), datetime.now(timezone.utc).isoformat(timespec="microseconds")),
         )
 
 
@@ -333,13 +385,59 @@ def get_quest() -> Optional[dict]:
 
 def quest_progress(user_id: int, quest: dict) -> int:
     where_type = "" if quest["report_type"] == "any" else " AND report_type = ?"
-    params = (user_id,) if quest["report_type"] == "any" else (user_id, quest["report_type"])
+    params = (user_id, quest["created_at"]) if quest["report_type"] == "any" else (user_id, quest["created_at"], quest["report_type"])
     with sqlite3.connect(DATABASE_PATH) as connection:
         row = connection.execute(
-            "SELECT COUNT(*) FROM reports WHERE user_id = ? AND status = 'approved'" + where_type,
+            "SELECT COUNT(*) FROM reports WHERE user_id = ? AND status = 'approved' AND decided_at > ?" + where_type,
             params,
         ).fetchone()
     return int(row[0])
+
+
+def save_ban(user_id: int, duration_minutes: Optional[int], admin_id: int) -> None:
+    now = datetime.now(timezone.utc)
+    banned_until = None if duration_minutes is None else datetime.fromtimestamp(
+        now.timestamp() + duration_minutes * 60, timezone.utc
+    ).isoformat(timespec="seconds")
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute(
+            "INSERT INTO bans(user_id, banned_until, created_at, created_by) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET banned_until=excluded.banned_until, created_at=excluded.created_at, created_by=excluded.created_by",
+            (user_id, banned_until, now.isoformat(timespec="seconds"), admin_id),
+        )
+
+
+def active_ban(user_id: int) -> Optional[dict]:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute("SELECT * FROM bans WHERE user_id = ?", (user_id,)).fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        if data["banned_until"] and datetime.fromisoformat(data["banned_until"]) <= datetime.now(timezone.utc):
+            connection.execute("DELETE FROM bans WHERE user_id = ?", (user_id,))
+            return None
+        return data
+
+
+def list_bans() -> list[dict]:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute("SELECT * FROM bans ORDER BY created_at DESC").fetchall()
+    return [data for row in rows if (data := active_ban(int(row["user_id"]))) is not None]
+
+
+def unban_user(user_id: int) -> None:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute("DELETE FROM bans WHERE user_id = ?", (user_id,))
+
+
+def get_admin_history() -> tuple[list[dict], list[dict]]:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        approved = connection.execute("SELECT id, status FROM reports WHERE status = 'approved' ORDER BY decided_at DESC, id DESC LIMIT 3").fetchall()
+        other = connection.execute("SELECT id, status FROM reports WHERE status != 'approved' ORDER BY id DESC").fetchall()
+    return [dict(row) for row in approved], [dict(row) for row in other]
 
 
 def get_report(report_id: int) -> Optional[dict]:
@@ -386,7 +484,7 @@ def set_decision(
     decision: str,
     comment: Optional[str],
 ) -> None:
-    decided_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    decided_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
     with sqlite3.connect(DATABASE_PATH) as connection:
         connection.execute(
@@ -448,9 +546,10 @@ async def delete_menus(
     user_id: int,
     menu_kind: str,
     keep_message_id: Optional[int] = None,
+    additional_keep_message_ids: Optional[set[int]] = None,
 ) -> None:
     for message_id in menu_ids(user_id, menu_kind):
-        if message_id == keep_message_id:
+        if message_id == keep_message_id or (additional_keep_message_ids and message_id in additional_keep_message_ids):
             continue
 
         try:
@@ -469,6 +568,13 @@ async def send_menu(
     keyboard: InlineKeyboardMarkup,
     parse_mode: Optional[str] = None,
 ) -> Message:
+    image_name = MENU_IMAGE_FILES.get(menu_kind)
+    image_path = MENU_ASSET_DIR / image_name if image_name else None
+    picture_message_id = None
+    if image_path and image_path.is_file():
+        picture = await bot.send_photo(user_id, FSInputFile(image_path))
+        picture_message_id = picture.message_id
+        track_menu(user_id, menu_kind, picture.message_id)
     message = await bot.send_message(
         user_id,
         text,
@@ -481,6 +587,7 @@ async def send_menu(
         user_id,
         menu_kind,
         keep_message_id=message.message_id,
+        additional_keep_message_ids={picture_message_id} if picture_message_id else None,
     )
     return message
 
@@ -597,8 +704,37 @@ def admin_root_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🧹 Удалить все данные", callback_data="admquest:clear")],
         [InlineKeyboardButton(text="🏆 Создать квест", callback_data="admquest:builder")],
+        [InlineKeyboardButton(text="🗑 Удалить квест", callback_data="admquest:delete_quest")],
+        [InlineKeyboardButton(text="🚫 Бан / разбан", callback_data="admquest:ban_menu")],
+        [InlineKeyboardButton(text="📚 История заявок", callback_data="admquest:history")],
         [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home:menu")],
     ])
+
+
+def ban_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🚫 Забанить пользователя", callback_data="admquest:ban_start")],
+        [InlineKeyboardButton(text="✅ Разбанить пользователя", callback_data="admquest:unban_list")],
+        [InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admquest:panel")],
+    ])
+
+
+def unban_keyboard(bans: list[dict]) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=f"🆔 {item['user_id']}", callback_data=f"admquest:unban:{item['user_id']}")] for item in bans]
+    rows.append([InlineKeyboardButton(text="⬅️ К банам", callback_data="admquest:ban_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_history_keyboard(approved: list[dict], other: list[dict]) -> InlineKeyboardMarkup:
+    rows = []
+    if approved:
+        rows.append([InlineKeyboardButton(text="✅ Одобренные", callback_data="adminhist:noop")])
+        rows.extend([[InlineKeyboardButton(text=f"#{row['id']}", callback_data=f"adminhist:open:{row['id']}")] for row in approved])
+    if other:
+        rows.append([InlineKeyboardButton(text="⏳ Ожидают решения / отклонены", callback_data="adminhist:noop")])
+        rows.extend([[InlineKeyboardButton(text=f"#{row['id']}", callback_data=f"adminhist:open:{row['id']}")] for row in other])
+    rows.append([InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admquest:panel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def clear_confirm_keyboard() -> InlineKeyboardMarkup:
@@ -865,12 +1001,13 @@ async def send_report_to_admins(
     bot: Bot,
     report_id: int,
     data: dict,
+    recipient_ids: Optional[set[int]] = None,
 ) -> int:
     caption = build_admin_caption(report_id, data)
     photos = data.get("photos") or []
     delivered = 0
 
-    for admin_id in ADMIN_IDS:
+    for admin_id in (recipient_ids if recipient_ids is not None else ADMIN_IDS):
         try:
             review_keyboard = admin_review_keyboard(report_id)
             if photos and len(caption) <= 1024:
@@ -1219,14 +1356,12 @@ async def home_callback(
             target = int(quest["required_count"])
             kind = {"bug": "🐛 баг-репортам", "scam": "🚨 скам-репортам", "any": "📨 любым репортам"}.get(quest["report_type"], "репортам")
             filled = min(progress, target)
-            bar = "🟩" * min(filled, 10) + "⬜️" * max(0, 10 - min(filled, 10))
+            bar = "" if target > 10 else "\n" + "🟩" * filled + "⬜️" * (target - filled)
             body = (f"🏆 <b>Квест: активный</b>\n\n"
                     f"📌 Условие: получить одобрение {target} {kind}.\n"
-                    f"📊 Ваш прогресс: <b>{min(progress, target)}/{target}</b>\n{bar}\n\n"
-                    f"🎁 <b>Приз</b>\n{html.escape(quest.get('prize_text') or 'Приз на изображении')}")
+                    f"📊 Ваш прогресс: <b>{min(progress, target)}/{target}</b>{bar}\n\n"
+                    "🎁 <b>Награда будет указана при выполнении квеста.</b>")
             await send_menu(bot, user_id, "quests", body, quest_public_keyboard(), parse_mode="HTML")
-            if quest.get("prize_photo_id"):
-                await bot.send_photo(user_id, quest["prize_photo_id"], caption="🎁 Изображение приза")
 
     await callback.answer()
 
@@ -1239,6 +1374,9 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         return
     action = callback.data.split(":", 1)[1]
     if action == "panel":
+        quest_admin_states.pop(user_id, None)
+        ban_admin_states.pop(user_id, None)
+        ban_targets.pop(user_id, None)
         await send_menu(bot, user_id, "admin", "⚙️ <b>Панель администратора</b>\n\nВыберите действие.", admin_root_keyboard(), parse_mode="HTML")
     elif action == "clear":
         await send_menu(bot, user_id, "admin", "⚠️ <b>Удалить все данные?</b>\n\nБудут удалены все репорты, черновики, меню и активный квест. Это действие нельзя отменить.", clear_confirm_keyboard(), parse_mode="HTML")
@@ -1247,6 +1385,8 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         reports.clear()
         quest_drafts.clear()
         quest_admin_states.clear()
+        ban_admin_states.clear()
+        ban_targets.clear()
         pending_bug_reset.clear()
         for task in list(photo_tasks.values()):
             if not task.done():
@@ -1254,6 +1394,9 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         photo_tasks.clear()
         await send_menu(bot, user_id, "admin", "✅ Все данные удалены.", admin_root_keyboard())
     elif action == "builder":
+        if get_quest():
+            await callback.answer("Сначала удалите текущий квест — активный квест может быть только один.", show_alert=True)
+            return
         quest_drafts[user_id] = {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None}
         await send_menu(bot, user_id, "admin", "🏆 <b>Конструктор квеста</b>\n\n1. Задайте условия\n2. Заполните приз\n3. Создайте квест", admin_quest_keyboard(quest_drafts[user_id]), parse_mode="HTML")
     elif action == "conditions":
@@ -1293,10 +1436,73 @@ async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
         draft = quest_drafts.get(user_id, {})
         if not (draft.get("conditions_ready") and draft.get("required_count") and (draft.get("prize_text") or draft.get("prize_photo_id"))):
             await callback.answer("Сначала завершите условия и заполните приз", show_alert=True); return
+        if get_quest():
+            await callback.answer("Уже есть активный квест. Удалите его перед публикацией нового.", show_alert=True); return
         save_quest(draft)
         quest_drafts.pop(user_id, None)
         await send_menu(bot, user_id, "admin", "🎉 <b>Квест опубликован!</b> Он уже доступен пользователям в разделе «Квесты».", admin_root_keyboard(), parse_mode="HTML")
+    elif action == "delete_quest":
+        if not get_quest():
+            await callback.answer("Активного квеста нет", show_alert=True)
+            return
+        await send_menu(bot, user_id, "admin", "🗑 Удалить активный квест? Пользовательский прогресс больше не будет показываться.", InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🗑 Да, удалить квест", callback_data="admquest:delete_yes")],
+            [InlineKeyboardButton(text="↩️ Отмена", callback_data="admquest:panel")],
+        ]))
+    elif action == "delete_yes":
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            connection.execute("DELETE FROM quests")
+        await send_menu(bot, user_id, "admin", "✅ Квест удалён.", admin_root_keyboard())
+    elif action == "ban_menu":
+        await send_menu(bot, user_id, "admin", "🚫 <b>Управление банами</b>\n\nМожно ограничить доступ на время или навсегда.", ban_menu_keyboard(), parse_mode="HTML")
+    elif action == "ban_start":
+        ban_admin_states[user_id] = "user_id"
+        await send_menu(bot, user_id, "admin", "🆔 Отправьте Telegram ID пользователя, которого нужно забанить.", admin_back_keyboard())
+    elif action == "unban_list":
+        bans = list_bans()
+        text = "✅ <b>Забаненные пользователи</b>\n\n" + ("\n".join(f"🆔 {ban['user_id']}" for ban in bans) if bans else "Сейчас забаненных нет.")
+        await send_menu(bot, user_id, "admin", text, unban_keyboard(bans), parse_mode="HTML")
+    elif action.startswith("unban:"):
+        try:
+            target_id = int(action.split(":", 1)[1])
+        except ValueError:
+            await callback.answer("Некорректный ID", show_alert=True)
+            return
+        unban_user(target_id)
+        bans = list_bans()
+        await send_menu(bot, user_id, "admin", f"✅ Пользователь {target_id} разбанен.\n\nЗабаненных: {len(bans)}", unban_keyboard(bans))
+    elif action == "history":
+        approved, other = get_admin_history()
+        lines = ["📚 <b>История заявок</b>", "", "✅ Одобренные — последние 3:"]
+        lines.extend(f"#{row['id']}" for row in approved)
+        lines.extend(["", "⏳ Все не одобренные:"])
+        lines.extend(f"#{row['id']}" for row in other)
+        if not approved and not other:
+            lines.append("Заявок пока нет.")
+        await send_menu(bot, user_id, "admin", "\n".join(lines), admin_history_keyboard(approved, other), parse_mode="HTML")
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adminhist:"))
+async def admin_history_callback(callback: CallbackQuery, bot: Bot) -> None:
+    admin_id = callback.from_user.id
+    if admin_id not in ADMIN_IDS or callback.message is None or callback.message.chat.type != "private":
+        await callback.answer("⚠️ Недостаточно прав", show_alert=True)
+        return
+    if callback.data == "adminhist:noop":
+        await callback.answer()
+        return
+    try:
+        report_id = int(callback.data.rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный номер заявки", show_alert=True)
+        return
+    data = get_report(report_id)
+    if not data:
+        await callback.answer("Заявка больше недоступна", show_alert=True)
+        return
+    delivered = await send_report_to_admins(bot, report_id, data, {admin_id})
+    await callback.answer("✅ Заявка отправлена повторно" if delivered else "⚠️ Не удалось переотправить заявку", show_alert=not delivered)
 
 
 @router.callback_query(F.data.startswith("history:"))
@@ -1486,9 +1692,8 @@ async def photos_callback(
             bot,
             user_id,
             (
-                f"🖼️ Отправьте до {MAX_PHOTOS} изображений одним альбомом "
-                "или отдельными сообщениями. После отправки бот вернёт "
-                "вас к форме."
+                "🖼️ Отправьте одно изображение. Можно прикрепить только один скриншот. "
+                "После отправки бот вернёт вас к форме."
             ),
             back_keyboard(),
             report.report_type,
@@ -1604,6 +1809,36 @@ async def private_text_message(
         except TelegramForbiddenError:
             pass
 
+        return
+
+    ban_state = ban_admin_states.get(user_id)
+    if user_id in ADMIN_IDS and ban_state == "user_id":
+        raw_id = message.text.strip()
+        if not raw_id.isdigit() or int(raw_id) <= 0:
+            await message.reply("⚠️ Отправьте положительный числовой Telegram ID.")
+            return
+        target_id = int(raw_id)
+        if target_id in ADMIN_IDS:
+            await message.reply("⚠️ Нельзя забанить администратора бота.")
+            return
+        ban_targets[user_id] = target_id
+        ban_admin_states[user_id] = "duration"
+        await send_menu(bot, user_id, "admin", f"⏱ Укажите срок бана для пользователя <code>{target_id}</code>: число минут или слово «навсегда».", admin_back_keyboard(), parse_mode="HTML")
+        return
+    if user_id in ADMIN_IDS and ban_state == "duration":
+        raw_duration = message.text.strip().lower()
+        if raw_duration in {"навсегда", "навсегда!", "forever"}:
+            duration = None
+        elif raw_duration.isdigit() and 1 <= int(raw_duration) <= 525600:
+            duration = int(raw_duration)
+        else:
+            await message.reply("⚠️ Укажите число минут от 1 до 525600 или напишите «навсегда».")
+            return
+        target_id = ban_targets.pop(user_id)
+        save_ban(target_id, duration, user_id)
+        ban_admin_states.pop(user_id, None)
+        duration_text = "навсегда" if duration is None else f"на {duration} мин."
+        await send_menu(bot, user_id, "admin", f"✅ Пользователь <code>{target_id}</code> забанен {duration_text}.", ban_menu_keyboard(), parse_mode="HTML")
         return
 
     quest_state = quest_admin_states.get(user_id)
@@ -1779,7 +2014,7 @@ async def admin_callback(
         report_id = int(parts[3])
         data = get_report(report_id)
 
-        if not data or data["status"] != "pending":
+        if not data or data["status"] not in {"pending", "rejected"}:
             await callback.answer(
                 "⚠️ Заявка уже обработана или удалена из истории",
                 show_alert=True,
@@ -1800,7 +2035,7 @@ async def admin_callback(
         report_id = int(parts[3])
         data = get_report(report_id)
 
-        if not data or data["status"] != "pending":
+        if not data or data["status"] not in {"pending", "rejected"}:
             await callback.answer(
                 "⚠️ Заявка уже обработана или удалена",
                 show_alert=True,
