@@ -31,7 +31,7 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_IDS = {5976282183, 750545571}
 
-MAX_PHOTOS = 6
+MAX_PHOTOS = 1
 MAX_DESCRIPTION_LENGTH = 1000
 MAX_COMMENT_LENGTH = 1000
 MAX_HISTORY_RECORDS = 3
@@ -95,6 +95,8 @@ reports: dict[tuple[int, str], Report] = {}
 photo_tasks: dict[int, asyncio.Task] = {}
 admin_comments: dict[int, AdminComment] = {}
 pending_bug_reset: set[int] = set()
+quest_admin_states: dict[int, str] = {}
+quest_drafts: dict[int, dict] = {}
 bot_username: Optional[str] = None
 
 
@@ -161,6 +163,18 @@ def init_database() -> None:
                 menu_kind TEXT NOT NULL,
                 message_id INTEGER NOT NULL,
                 PRIMARY KEY(user_id, menu_kind, message_id)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quests (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                report_type TEXT NOT NULL,
+                required_count INTEGER NOT NULL,
+                prize_text TEXT,
+                prize_photo_id TEXT,
+                created_at TEXT NOT NULL
             )
             """
         )
@@ -285,23 +299,47 @@ def add_report(
         )
         report_id = int(cursor.lastrowid)
 
+    return report_id
+
+
+def clear_all_data() -> None:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute("DELETE FROM reports")
+        connection.execute("DELETE FROM drafts")
+        connection.execute("DELETE FROM menu_messages")
+        connection.execute("DELETE FROM quests")
+        connection.execute("DELETE FROM sqlite_sequence WHERE name = 'reports'")
+
+
+def save_quest(quest: dict) -> None:
+    with sqlite3.connect(DATABASE_PATH) as connection:
         connection.execute(
-            """
-            DELETE FROM reports
-            WHERE user_id = ?
-              AND report_type = ?
-              AND id NOT IN (
-                SELECT id
-                  FROM reports
-                  WHERE user_id = ? AND report_type = ?
-                  ORDER BY id DESC
-                  LIMIT ?
-              )
-            """,
-            (user_id, report.report_type, user_id, report.report_type, MAX_HISTORY_RECORDS),
+            """INSERT INTO quests(id, report_type, required_count, prize_text, prize_photo_id, created_at)
+               VALUES(1, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET report_type=excluded.report_type,
+                 required_count=excluded.required_count, prize_text=excluded.prize_text,
+                 prize_photo_id=excluded.prize_photo_id, created_at=excluded.created_at""",
+            (quest["report_type"], quest["required_count"], quest.get("prize_text"),
+             quest.get("prize_photo_id"), datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")),
         )
 
-    return report_id
+
+def get_quest() -> Optional[dict]:
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute("SELECT * FROM quests WHERE id = 1").fetchone()
+    return dict(row) if row else None
+
+
+def quest_progress(user_id: int, quest: dict) -> int:
+    where_type = "" if quest["report_type"] == "any" else " AND report_type = ?"
+    params = (user_id,) if quest["report_type"] == "any" else (user_id, quest["report_type"])
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM reports WHERE user_id = ? AND status = 'approved'" + where_type,
+            params,
+        ).fetchone()
+    return int(row[0])
 
 
 def get_report(report_id: int) -> Optional[dict]:
@@ -459,7 +497,7 @@ def form_text(report: Report, notice: Optional[str] = None) -> str:
     report_name = "скам-репорта" if is_scam else "бага"
     description_name = "скама" if is_scam else "бага"
     topic_line = f"{topic_mark} Тема репорта*\n" if not is_scam else ""
-    photo_label = "Изображения*: " if is_scam else "Изображения (необязательно): "
+    photo_label = "Скриншот*: " if is_scam else "Скриншот (необязательно): "
 
     text = (
         "🐛\n"
@@ -500,7 +538,7 @@ def form_keyboard(report: Report) -> InlineKeyboardMarkup:
                 text=(
                     "✅ 🖼️ Прикрепить изображение"
                     if report.photos
-                    else ("🖼️ Прикрепить изображение*" if is_scam else "🖼️ Прикрепить изображение (необязательно)")
+                    else ("🖼️ Прикрепить скриншот*" if is_scam else "🖼️ Прикрепить скриншот (необязательно)")
                 ),
                 callback_data="photos",
             )
@@ -520,9 +558,8 @@ def form_keyboard(report: Report) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def home_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def home_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
+    rows = [
             [
                 InlineKeyboardButton(
                     text="🐛 Отправить баг",
@@ -530,6 +567,7 @@ def home_keyboard() -> InlineKeyboardMarkup:
                 )
             ],
             [InlineKeyboardButton(text="🚨 Отправить скам-репорт", callback_data="home:scam")],
+            [InlineKeyboardButton(text="🏆 Квесты", callback_data="home:quests")],
             [
                 InlineKeyboardButton(
                     text="📜 История заявок",
@@ -537,7 +575,65 @@ def home_keyboard() -> InlineKeyboardMarkup:
                 )
             ],
         ]
-    )
+    if is_admin:
+        rows.append([InlineKeyboardButton(text="⚙️ Админ-панель", callback_data="admquest:panel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_quest_keyboard(quest: Optional[dict] = None) -> InlineKeyboardMarkup:
+    conditions = "✅ Условия" if quest and quest.get("conditions_ready") else "📋 Условия"
+    prize_done = bool(quest and quest.get("prize_ready"))
+    rows = [
+        [InlineKeyboardButton(text=conditions, callback_data="admquest:conditions")],
+        [InlineKeyboardButton(text=("✅ Приз" if prize_done else "🎁 Приз"), callback_data="admquest:prize")],
+    ]
+    ready = bool(quest and quest.get("required_count") and quest.get("conditions_ready") and prize_done)
+    rows.append([InlineKeyboardButton(text="🚀 Создать квест" if ready else "🔒 Создать квест", callback_data="admquest:create")])
+    rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="home:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_root_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🧹 Удалить все данные", callback_data="admquest:clear")],
+        [InlineKeyboardButton(text="🏆 Создать квест", callback_data="admquest:builder")],
+        [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home:menu")],
+    ])
+
+
+def clear_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🗑 Да, удалить всё", callback_data="admquest:clear_yes")],
+        [InlineKeyboardButton(text="↩️ Отмена", callback_data="admquest:panel")],
+    ])
+
+
+def admin_back_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admquest:builder")]])
+
+
+def quest_prize_keyboard(draft: dict) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="🖼️ Прикрепить фото", callback_data="admquest:prize_photo")],
+        [InlineKeyboardButton(text="✍️ Добавить текст", callback_data="admquest:prize_text")],
+    ]
+    if draft.get("prize_text") or draft.get("prize_photo_id"):
+        rows.append([InlineKeyboardButton(text="✅ Завершить заполнение приза", callback_data="admquest:prize_done")])
+    rows.append([InlineKeyboardButton(text="⬅️ В панель", callback_data="admquest:panel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def quest_type_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🐛 Баг-репорты", callback_data="admquest:type:bug")],
+        [InlineKeyboardButton(text="🚨 Скам-репорты", callback_data="admquest:type:scam")],
+        [InlineKeyboardButton(text="🎯 Без разницы", callback_data="admquest:type:any")],
+        [InlineKeyboardButton(text="⬅️ В панель", callback_data="admquest:panel")],
+    ])
+
+
+def quest_public_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏠 Главное меню", callback_data="home:menu")]])
 
 
 def history_keyboard() -> InlineKeyboardMarkup:
@@ -982,7 +1078,7 @@ async def start_command(
         user_id,
         "home",
         "🏠 Главное меню. Выберите действие:",
-        home_keyboard(),
+        home_keyboard(message.from_user.id in ADMIN_IDS),
     )
 
 
@@ -1069,7 +1165,7 @@ async def cancel_command(message: Message, bot: Bot) -> None:
         user_id,
         "home",
         "🏠 Главное меню. Выберите действие:",
-        home_keyboard(),
+        home_keyboard(user_id in ADMIN_IDS),
     )
 
 
@@ -1095,7 +1191,7 @@ async def home_callback(
             user_id,
             "home",
             "🏠 Главное меню. Выберите действие:",
-            home_keyboard(),
+            home_keyboard(user_id in ADMIN_IDS),
         )
 
     elif action == "report":
@@ -1114,6 +1210,92 @@ async def home_callback(
             history_keyboard(),
         )
 
+    elif action == "quests":
+        quest = get_quest()
+        if not quest:
+            await send_menu(bot, user_id, "quests", "🏆 <b>Квесты</b>\n\nСейчас активных квестов нет. Загляните позже!", quest_public_keyboard(), parse_mode="HTML")
+        else:
+            progress = quest_progress(user_id, quest)
+            target = int(quest["required_count"])
+            kind = {"bug": "🐛 баг-репортам", "scam": "🚨 скам-репортам", "any": "📨 любым репортам"}.get(quest["report_type"], "репортам")
+            filled = min(progress, target)
+            bar = "🟩" * min(filled, 10) + "⬜️" * max(0, 10 - min(filled, 10))
+            body = (f"🏆 <b>Квест: активный</b>\n\n"
+                    f"📌 Условие: получить одобрение {target} {kind}.\n"
+                    f"📊 Ваш прогресс: <b>{min(progress, target)}/{target}</b>\n{bar}\n\n"
+                    f"🎁 <b>Приз</b>\n{html.escape(quest.get('prize_text') or 'Приз на изображении')}")
+            await send_menu(bot, user_id, "quests", body, quest_public_keyboard(), parse_mode="HTML")
+            if quest.get("prize_photo_id"):
+                await bot.send_photo(user_id, quest["prize_photo_id"], caption="🎁 Изображение приза")
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admquest:"))
+async def admin_quest_callback(callback: CallbackQuery, bot: Bot) -> None:
+    user_id = callback.from_user.id
+    if user_id not in ADMIN_IDS or callback.message is None or callback.message.chat.type != "private":
+        await callback.answer("⚠️ Недостаточно прав", show_alert=True)
+        return
+    action = callback.data.split(":", 1)[1]
+    if action == "panel":
+        await send_menu(bot, user_id, "admin", "⚙️ <b>Панель администратора</b>\n\nВыберите действие.", admin_root_keyboard(), parse_mode="HTML")
+    elif action == "clear":
+        await send_menu(bot, user_id, "admin", "⚠️ <b>Удалить все данные?</b>\n\nБудут удалены все репорты, черновики, меню и активный квест. Это действие нельзя отменить.", clear_confirm_keyboard(), parse_mode="HTML")
+    elif action == "clear_yes":
+        clear_all_data()
+        reports.clear()
+        quest_drafts.clear()
+        quest_admin_states.clear()
+        pending_bug_reset.clear()
+        for task in list(photo_tasks.values()):
+            if not task.done():
+                task.cancel()
+        photo_tasks.clear()
+        await send_menu(bot, user_id, "admin", "✅ Все данные удалены.", admin_root_keyboard())
+    elif action == "builder":
+        quest_drafts[user_id] = {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None}
+        await send_menu(bot, user_id, "admin", "🏆 <b>Конструктор квеста</b>\n\n1. Задайте условия\n2. Заполните приз\n3. Создайте квест", admin_quest_keyboard(quest_drafts[user_id]), parse_mode="HTML")
+    elif action == "conditions":
+        quest_drafts.setdefault(user_id, {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None})
+        await send_menu(bot, user_id, "admin", "📋 <b>Условия квеста</b>\n\nСначала выберите, какие одобренные репорты засчитывать:", quest_type_keyboard(), parse_mode="HTML")
+    elif action.startswith("type:"):
+        report_type = action.split(":", 1)[1]
+        if report_type not in {"bug", "scam", "any"}:
+            await callback.answer("Неизвестный тип", show_alert=True); return
+        draft = quest_drafts.setdefault(user_id, {"prize_text": None, "prize_photo_id": None})
+        draft.update(report_type=report_type, conditions_ready=False)
+        quest_admin_states[user_id] = "condition_count"
+        labels = {"bug": "баг-репортов", "scam": "скам-репортов", "any": "любых репортов"}
+        await send_menu(bot, user_id, "admin", f"🔢 Сколько одобренных {labels[report_type]} нужно?\n\nОтправьте целое число от 1 до 1000.", admin_back_keyboard())
+    elif action == "conditions_done":
+        draft = quest_drafts.get(user_id, {})
+        if not draft.get("required_count"):
+            await callback.answer("Сначала задайте условия", show_alert=True); return
+        draft["conditions_ready"] = True
+        await send_menu(bot, user_id, "admin", "✅ Условия сохранены.\n🎁 Количество призов: 1 (пока доступен только один).", admin_quest_keyboard(draft))
+    elif action == "prize":
+        draft = quest_drafts.setdefault(user_id, {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None})
+        await send_menu(bot, user_id, "admin", "🎁 <b>Заполнение приза</b>\n\nДобавьте текст, фото или оба варианта. Чтобы продолжить, нужен хотя бы один.", quest_prize_keyboard(draft), parse_mode="HTML")
+    elif action == "prize_photo":
+        quest_admin_states[user_id] = "prize_photo"
+        await send_menu(bot, user_id, "admin", "🖼️ Отправьте одно фото приза.", admin_back_keyboard())
+    elif action == "prize_text":
+        quest_admin_states[user_id] = "prize_text"
+        await send_menu(bot, user_id, "admin", "✍️ Отправьте текст приза одним сообщением (до 1000 символов).", admin_back_keyboard())
+    elif action == "prize_done":
+        draft = quest_drafts.get(user_id, {})
+        if not (draft.get("prize_text") or draft.get("prize_photo_id")):
+            await callback.answer("Добавьте текст или фото", show_alert=True); return
+        draft["prize_ready"] = True
+        await send_menu(bot, user_id, "admin", "✅ Приз заполнен.", admin_quest_keyboard(draft))
+    elif action == "create":
+        draft = quest_drafts.get(user_id, {})
+        if not (draft.get("conditions_ready") and draft.get("required_count") and (draft.get("prize_text") or draft.get("prize_photo_id"))):
+            await callback.answer("Сначала завершите условия и заполните приз", show_alert=True); return
+        save_quest(draft)
+        quest_drafts.pop(user_id, None)
+        await send_menu(bot, user_id, "admin", "🎉 <b>Квест опубликован!</b> Он уже доступен пользователям в разделе «Квесты».", admin_root_keyboard(), parse_mode="HTML")
     await callback.answer()
 
 
@@ -1324,6 +1506,12 @@ async def photo_message(
         return
 
     user_id = message.from_user.id
+    if user_id in ADMIN_IDS and quest_admin_states.get(user_id) == "prize_photo":
+        draft = quest_drafts.setdefault(user_id, {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None})
+        draft["prize_photo_id"] = message.photo[-1].file_id
+        quest_admin_states.pop(user_id, None)
+        await send_menu(bot, user_id, "admin", "✅ Фото приза добавлено.", quest_prize_keyboard(draft))
+        return
     report = next((reports.get((user_id, kind)) for kind in ("bug", "scam") if reports.get((user_id, kind)) and reports[(user_id, kind)].mode == "photos"), None)
     if not report:
         return
@@ -1416,6 +1604,32 @@ async def private_text_message(
         except TelegramForbiddenError:
             pass
 
+        return
+
+    quest_state = quest_admin_states.get(user_id)
+    if user_id in ADMIN_IDS and quest_state == "condition_count":
+        raw_count = message.text.strip()
+        if not raw_count.isdigit() or not 1 <= int(raw_count) <= 1000:
+            await message.reply("⚠️ Введите целое число от 1 до 1000.")
+            return
+        draft = quest_drafts.setdefault(user_id, {})
+        draft["required_count"] = int(raw_count)
+        draft["conditions_ready"] = False
+        quest_admin_states.pop(user_id, None)
+        await send_menu(bot, user_id, "admin", f"🔢 Нужно одобрение репортов: <b>{raw_count}</b>\n🎁 Количество призов: <b>1</b> (пока доступен только один).\n\nНажмите «Ок», чтобы завершить условия.", InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Ок, условия готовы", callback_data="admquest:conditions_done")],
+            [InlineKeyboardButton(text="⬅️ В панель", callback_data="admquest:panel")],
+        ]), parse_mode="HTML")
+        return
+    if user_id in ADMIN_IDS and quest_state == "prize_text":
+        text = message.text.strip()
+        if not text:
+            await message.reply("⚠️ Текст приза не может быть пустым.")
+            return
+        draft = quest_drafts.setdefault(user_id, {"report_type": None, "required_count": None, "conditions_ready": False, "prize_text": None, "prize_photo_id": None})
+        draft["prize_text"] = text[:1000]
+        quest_admin_states.pop(user_id, None)
+        await send_menu(bot, user_id, "admin", "✅ Текст приза добавлен.", quest_prize_keyboard(draft))
         return
 
     report = next((reports.get((user_id, kind)) for kind in ("bug", "scam") if reports.get((user_id, kind)) and reports[(user_id, kind)].mode == "description"), None)
